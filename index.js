@@ -9,7 +9,7 @@ const BUCKET = "command-clips";
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 const ALLOWED_MIME = new Set([
   "video/mp4", "video/webm", "video/quicktime",
-  "image/jpeg", "image/png", "image/webp",
+  "image/jpeg", "image/png", "image/webp", "image/gif",
 ]);
 const FOLDERS = new Set(["Founders On-Camera", "Deal Stories", "Shop B-Roll", "Raven Demos"]);
 const ACTIVE_BOTS = [
@@ -152,6 +152,7 @@ function extForMime(mime) {
   if (mime === "image/png") return "png";
   if (mime === "image/webp") return "webp";
   if (mime === "image/jpeg") return "jpg";
+  if (mime === "image/gif") return "gif";
   return "mp4";
 }
 
@@ -1324,16 +1325,35 @@ function signedUploadUrlFromPayload(signed) {
   return `${SUPABASE_URL}/storage/v1/${raw.replace(/^\/+/, "")}`;
 }
 
-function mimeFromUpload(mime, filename) {
+function canonicalUploadMime(mime) {
   const type = String(mime || "").toLowerCase().trim();
-  if (ALLOWED_MIME.has(type)) return type;
+  if (type === "image/jpg" || type === "image/pjpeg") return "image/jpeg";
+  if (type === "image/heif" || type === "image/heic-sequence" || type === "image/heif-sequence") return "image/heic";
+  return type;
+}
+
+function mimeFromFilename(filename) {
   const name = String(filename || "").toLowerCase();
-  if (name.endsWith(".mp4")) return "video/mp4";
+  if (name.endsWith(".mp4") || name.endsWith(".m4v")) return "video/mp4";
   if (name.endsWith(".webm")) return "video/webm";
   if (name.endsWith(".mov") || name.endsWith(".qt")) return "video/quicktime";
   if (name.endsWith(".jpg") || name.endsWith(".jpeg")) return "image/jpeg";
   if (name.endsWith(".png")) return "image/png";
   if (name.endsWith(".webp")) return "image/webp";
+  if (name.endsWith(".gif")) return "image/gif";
+  return "";
+}
+
+function mimeFromUpload(mime, filename) {
+  const type = canonicalUploadMime(mime);
+  const fromName = mimeFromFilename(filename);
+  // Ingest uploads default a missing browser MIME to video/mp4. Trust the filename
+  // when that default would otherwise store a photo as a video.
+  if (fromName && (!type || type === "application/octet-stream" || (type === "video/mp4" && fromName.startsWith("image/")))) {
+    return fromName;
+  }
+  if (ALLOWED_MIME.has(type)) return type;
+  if (fromName) return fromName;
   return type;
 }
 
@@ -2607,7 +2627,7 @@ export default {
         const mime = mimeFromUpload(body.mime, body.filename);
         const sizeBytes = Number(body.sizeBytes || 0);
         const folder = String(body.folder || "Shop B-Roll");
-        if (!ALLOWED_MIME.has(mime)) return json({ error: "Use MP4, WebM, MOV, JPEG, PNG, or WebP" }, 400);
+        if (!ALLOWED_MIME.has(mime)) return json({ error: "Use MP4, WebM, MOV, JPEG, PNG, GIF, or WebP" }, 400);
         if (!Number.isFinite(sizeBytes) || sizeBytes <= 0 || sizeBytes > MAX_UPLOAD_BYTES) {
           return json({ error: "File must be between 1 byte and 50 MB" }, 400);
         }
@@ -2649,7 +2669,7 @@ export default {
         if (!/^[a-zA-Z0-9._-]+$/.test(clipId) || !storagePath.startsWith("raw/")) {
           return json({ error: "Invalid clipId or storagePath" }, 400);
         }
-        if (!ALLOWED_MIME.has(mime)) return json({ error: "Use MP4, WebM, MOV, JPEG, PNG, or WebP" }, 400);
+        if (!ALLOWED_MIME.has(mime)) return json({ error: "Use MP4, WebM, MOV, JPEG, PNG, GIF, or WebP" }, 400);
         if (!Number.isFinite(sizeBytes) || sizeBytes <= 0 || sizeBytes > MAX_UPLOAD_BYTES) {
           return json({ error: "File must be between 1 byte and 50 MB" }, 400);
         }

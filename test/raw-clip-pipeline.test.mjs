@@ -115,6 +115,14 @@ describe("raw clip helpers", () => {
     assert.equal(mimeFromUpload("video/quicktime", "clip.mov"), "video/quicktime");
   });
 
+  it("keeps photo uploads as images when the browser MIME is empty or defaulted to MP4", () => {
+    assert.equal(mimeFromUpload("", "shot.PNG"), "image/png");
+    assert.equal(mimeFromUpload("image/jpg", "photo.jpg"), "image/jpeg");
+    assert.equal(mimeFromUpload("video/mp4", "photo.jpg"), "image/jpeg");
+    assert.equal(mimeFromUpload("image/gif", "loop.gif"), "image/gif");
+    assert.equal(mimeFromUpload("", "loop.gif"), "image/gif");
+  });
+
   it("builds a full Supabase signed upload URL from relative payloads", () => {
     assert.equal(
       signedUploadUrlFromPayload({ url: "/object/upload/sign/command-clips/raw/up-1.mov?token=abc" }),

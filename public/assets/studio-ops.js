@@ -61,8 +61,8 @@
   const CLIP_FOLDERS = ["Founders On-Camera", "Deal Stories", "Shop B-Roll", "Raven Demos"];
   const DEFAULT_UPLOAD_FOLDER = "Founders On-Camera";
   const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
-  const ALLOWED_MIME = new Set(["video/mp4", "video/webm", "video/quicktime", "image/jpeg", "image/png", "image/webp"]);
-  const FILE_ACCEPT = "video/mp4,video/webm,video/quicktime,.mp4,.mov,.webm,image/jpeg,image/png,image/webp";
+  const ALLOWED_MIME = new Set(["video/mp4", "video/webm", "video/quicktime", "image/jpeg", "image/png", "image/webp", "image/gif"]);
+  const FILE_ACCEPT = "video/mp4,video/webm,video/quicktime,.mp4,.mov,.webm,.m4v,image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif,.jpg,.jpeg,.png,.webp,.gif,.heic,.heif";
   const LIVE_STEPS = ["Uploading", "Cutting & Captions", "Rendering"];
 
   const state = {
@@ -387,17 +387,105 @@
     if (size < 1024 * 1024) return (size / 1024).toFixed(1) + " KB";
     return (size / (1024 * 1024)).toFixed(1) + " MB";
   }
+  function canonicalMime(type) {
+    const mime = String(type || "").toLowerCase().trim();
+    if (mime === "image/jpg" || mime === "image/pjpeg") return "image/jpeg";
+    if (mime === "image/heif" || mime === "image/heic-sequence" || mime === "image/heif-sequence") return "image/heic";
+    return mime;
+  }
+  function mimeFromName(name) {
+    const value = String(name || "").toLowerCase();
+    if (value.endsWith(".mp4") || value.endsWith(".m4v")) return "video/mp4";
+    if (value.endsWith(".webm")) return "video/webm";
+    if (value.endsWith(".mov") || value.endsWith(".qt")) return "video/quicktime";
+    if (value.endsWith(".jpg") || value.endsWith(".jpeg")) return "image/jpeg";
+    if (value.endsWith(".png")) return "image/png";
+    if (value.endsWith(".webp")) return "image/webp";
+    if (value.endsWith(".gif")) return "image/gif";
+    if (value.endsWith(".heic") || value.endsWith(".heif")) return "image/heic";
+    return "";
+  }
   function mimeFromFile(file) {
-    const type = String((file && file.type) || "").toLowerCase();
-    if (ALLOWED_MIME.has(type)) return type;
-    const name = String((file && file.name) || "").toLowerCase();
-    if (name.endsWith(".mp4")) return "video/mp4";
-    if (name.endsWith(".webm")) return "video/webm";
-    if (name.endsWith(".mov") || name.endsWith(".qt") || name.endsWith(".m4v")) return "video/quicktime";
-    if (name.endsWith(".jpg") || name.endsWith(".jpeg")) return "image/jpeg";
-    if (name.endsWith(".png")) return "image/png";
-    if (name.endsWith(".webp")) return "image/webp";
-    return type;
+    const type = canonicalMime(file && file.type);
+    const fromName = mimeFromName(file && file.name);
+    if (fromName && (!type || type === "application/octet-stream" || (type === "video/mp4" && fromName.startsWith("image/")))) {
+      return fromName;
+    }
+    if (ALLOWED_MIME.has(type) || type === "image/heic") return type;
+    return fromName || type;
+  }
+  function fileWithMime(file, mime) {
+    if (!file || !mime || file.type === mime) return file;
+    return new File([file], file.name, { type: mime, lastModified: file.lastModified || Date.now() });
+  }
+  async function convertHeicToJpeg(file) {
+    const bitmap = await createImageBitmap(file);
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, bitmap.width);
+    canvas.height = Math.max(1, bitmap.height);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Could not convert that HEIC photo.");
+    ctx.drawImage(bitmap, 0, 0);
+    if (typeof bitmap.close === "function") bitmap.close();
+    const blob = await new Promise((resolve, reject) => {
+      canvas.toBlob((next) => (next ? resolve(next) : reject(new Error("Could not convert that HEIC photo."))), "image/jpeg", 0.92);
+    });
+    const base = String(file.name || "photo").replace(/\.[^.]+$/, "") || "photo";
+    return new File([blob], base + ".jpg", { type: "image/jpeg", lastModified: Date.now() });
+  }
+  async function prepareStudioFile(file) {
+    if (!file) return file;
+    const mime = mimeFromFile(file);
+    if (mime === "image/heic") {
+      try {
+        return await convertHeicToJpeg(file);
+      } catch {
+        throw new Error("This browser could not read that HEIC photo. Export it as JPEG or PNG and drop it again.");
+      }
+    }
+    if (!ALLOWED_MIME.has(mime)) {
+      throw new Error("Use MP4, WebM, MOV, JPEG, PNG, GIF, WebP, or HEIC.");
+    }
+    return fileWithMime(file, mime);
+  }
+  function dragTypes(ev) {
+    try {
+      return Array.from((ev && ev.dataTransfer && ev.dataTransfer.types) || []);
+    } catch {
+      return [];
+    }
+  }
+  function isFileDrag(ev) {
+    const dt = ev && ev.dataTransfer;
+    if (!dt) return false;
+    if (dt.files && dt.files.length) return true;
+    const types = dragTypes(ev);
+    if (types.includes("Files") || types.includes("application/x-moz-file")) return true;
+    if (types.some((type) => /^(image|video)\//.test(type) || type === "public.file-url")) return true;
+    // Safari hides file types until drop, so an empty type list still has to be treated as a file drag.
+    return types.length === 0;
+  }
+  function assignFileToInput(input, file) {
+    if (!input || !file) return;
+    const transfer = new DataTransfer();
+    transfer.items.add(file);
+    input.files = transfer.files;
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  function setIngestDropError(message) {
+    const zone = document.querySelector(".dropzone");
+    if (!zone || !zone.parentElement) return;
+    let el = zone.parentElement.querySelector(".studio-ops-drop-error");
+    if (!message) {
+      if (el) el.remove();
+      return;
+    }
+    if (!el) {
+      el = document.createElement("p");
+      el.className = "studio-ops-attach-error studio-ops-drop-error";
+      zone.after(el);
+    }
+    el.textContent = message;
   }
   function titleFromFilename(name) {
     return String(name || "clip").replace(/\.[^.]+$/, "").trim().slice(0, 120) || "Uploaded clip";
@@ -2018,19 +2106,19 @@
     const thread = threadForClipId(state.chatClipId);
     const bubbles = thread.length
       ? thread.map(bubbleHtml).join("")
-      : `<div class="studio-ops-empty studio-ops-chat-empty">Drop a raw MP4 or MOV here to start the AI edit, or ask to pull up a finished clip.</div>`;
+      : `<div class="studio-ops-empty studio-ops-chat-empty">Drop a photo or raw MP4/MOV here to start the AI edit, or ask to pull up a finished clip.</div>`;
     const chips = thread.length ? "" : `<div class="studio-ops-chat-chips">
         ${CHAT_CHIPS.map((chip) => `<button type="button" class="studio-ops-chip" data-chip="${escapeAttr(chip)}">${escapeHtml(chip)}</button>`).join("")}
       </div>`;
     return `<div class="panel studio-ops-chat studio-ops-chat-view" id="studio-ops-chat-drop">
       <div class="studio-ops-drop-overlay" id="studio-ops-drop-overlay" aria-hidden="true">
-        <strong>Drop raw video to start AI edit</strong>
+        <strong>Drop a photo or raw video to start AI edit</strong>
       </div>
       <div class="studio-ops-chat-column">
         <div class="studio-ops-chat-head">
           <div class="studio-ops-chat-heading">
             <strong>Video Edit Chat</strong>
-            <p class="studio-ops-helper">Drop a raw video or tell the bots what to change.</p>
+            <p class="studio-ops-helper">Drop a photo or raw video, or tell the bots what to change.</p>
           </div>
           ${liveBotProgressHtml(thread)}
         </div>
@@ -2128,48 +2216,96 @@
     bindChatDrop(host.querySelector("#studio-ops-chat-drop") || host);
   }
 
-  function bindChatDrop(target) {
+  function bindDropTarget(target, onFile) {
     if (!target || target.dataset.dropBound === "1") return;
     target.dataset.dropBound = "1";
     let dragDepth = 0;
-    const hasFiles = (ev) => ev.dataTransfer && [...(ev.dataTransfer.types || [])].includes("Files");
-    target.addEventListener("dragenter", (ev) => {
-      if (!hasFiles(ev)) return;
+    const mark = (ev) => {
+      if (!isFileDrag(ev)) return false;
       ev.preventDefault();
-      dragDepth += 1;
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = "copy";
       target.classList.add("is-drop-target");
+      return true;
+    };
+    target.addEventListener("dragenter", (ev) => {
+      if (!mark(ev)) return;
+      dragDepth += 1;
     });
     target.addEventListener("dragover", (ev) => {
-      if (!hasFiles(ev)) return;
-      ev.preventDefault();
-      ev.dataTransfer.dropEffect = "copy";
-      target.classList.add("is-drop-target");
+      mark(ev);
     });
     target.addEventListener("dragleave", (ev) => {
-      if (!hasFiles(ev)) return;
+      if (!isFileDrag(ev)) return;
       dragDepth = Math.max(0, dragDepth - 1);
       if (dragDepth === 0) target.classList.remove("is-drop-target");
     });
     target.addEventListener("drop", (ev) => {
-      if (!hasFiles(ev)) return;
+      if (!isFileDrag(ev) && !(ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files.length)) return;
       ev.preventDefault();
+      ev.stopPropagation();
       dragDepth = 0;
       target.classList.remove("is-drop-target");
       const file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
-      if (file) queuePendingAttach(file);
+      if (file && typeof onFile === "function") onFile(file);
     });
-    ["dragenter", "dragover", "drop"].forEach((name) => {
-      target.addEventListener(name, (ev) => {
-        if (ev.dataTransfer && [...(ev.dataTransfer.types || [])].includes("Files")) ev.preventDefault();
+  }
+
+  function bindChatDrop(target) {
+    bindDropTarget(target, (file) => { void queuePendingAttach(file); });
+  }
+
+  function bindIngestDropzone() {
+    const zone = document.querySelector(".dropzone");
+    if (!zone) return;
+    const input = zone.querySelector("input[type=file]");
+    if (input && input.dataset.acceptBound !== "1") {
+      input.dataset.acceptBound = "1";
+      input.setAttribute("accept", FILE_ACCEPT);
+      input.addEventListener("change", (ev) => {
+        if (input.dataset.normalized === "1") return;
+        const file = input.files && input.files[0];
+        if (!file) return;
+        ev.stopImmediatePropagation();
+        void prepareStudioFile(file).then((prepared) => {
+          setIngestDropError("");
+          input.dataset.normalized = "1";
+          assignFileToInput(input, prepared);
+          input.dataset.normalized = "";
+        }).catch((err) => {
+          input.value = "";
+          setIngestDropError((err && err.message) || "Could not read that file.");
+        });
+      }, true);
+    }
+    bindDropTarget(zone, (file) => {
+      void prepareStudioFile(file).then((prepared) => {
+        setIngestDropError("");
+        if (input) {
+          input.dataset.normalized = "1";
+          assignFileToInput(input, prepared);
+          input.dataset.normalized = "";
+          return;
+        }
+      }).catch((err) => {
+        setIngestDropError((err && err.message) || "Could not read that file.");
       });
     });
   }
 
-  function queuePendingAttach(file) {
+  async function queuePendingAttach(file) {
     if (state.uploadBusy) return;
+    let prepared = file;
+    try {
+      prepared = await prepareStudioFile(file);
+    } catch (err) {
+      state.attachError = (err && err.message) || "Use MP4, WebM, MOV, JPEG, PNG, GIF, WebP, or HEIC.";
+      refreshChatPanel();
+      return;
+    }
+    file = prepared;
     const mime = mimeFromFile(file);
     if (!ALLOWED_MIME.has(mime)) {
-      state.attachError = "Use MP4, WebM, MOV, JPEG, PNG, or WebP.";
+      state.attachError = "Use MP4, WebM, MOV, JPEG, PNG, GIF, WebP, or HEIC.";
       refreshChatPanel();
       return;
     }
@@ -2529,6 +2665,16 @@
     window.__bciMarketingBotFetchFilter = true;
     const originalFetch = window.fetch.bind(window);
     window.fetch = async function (input, init) {
+      try {
+        const url = typeof input === "string" ? input : (input && input.url) || "";
+        if (/\/api\/clips\/upload-(url|complete)(?:\?|$)/.test(url) && init && typeof init.body === "string") {
+          const body = JSON.parse(init.body);
+          const fixed = mimeFromFile({ type: body.mime, name: body.filename });
+          if (fixed && fixed !== body.mime) {
+            init = { ...init, body: JSON.stringify({ ...body, mime: fixed }) };
+          }
+        }
+      } catch { /* keep the original upload body */ }
       const res = await originalFetch(input, init);
       try {
         const url = typeof input === "string" ? input : (input && input.url) || "";
@@ -2567,6 +2713,7 @@
       injectPostThisVideo();
       filterBotSection();
       tidyStudioChrome();
+      bindIngestDropzone();
       const stage = document.querySelector(".stage");
       if (!stage) return;
       if (state.view) stage.classList.add("studio-ops-open");
@@ -2593,8 +2740,10 @@
     installMarketingBotFetchFilter();
     document.addEventListener("click", onDocClick, true);
     const preventFileNav = (ev) => {
-      if (state.view !== "chat") return;
-      if (ev.dataTransfer && [...(ev.dataTransfer.types || [])].includes("Files")) ev.preventDefault();
+      if (!document.querySelector(".studio") && state.view !== "chat") return;
+      if (!isFileDrag(ev)) return;
+      ev.preventDefault();
+      if (ev.type === "dragover" && ev.dataTransfer) ev.dataTransfer.dropEffect = "copy";
     };
     document.addEventListener("dragover", preventFileNav);
     document.addEventListener("drop", preventFileNav);
