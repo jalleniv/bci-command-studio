@@ -118,11 +118,17 @@
     }
     return out;
   }
+  function emptyPlatform() {
+    return { handle: "", url: "", connected: false };
+  }
+  function connectedPlatform(handle, url) {
+    return { handle, url, connected: true };
+  }
   function defaultSocials() {
     const groups = {};
     for (const g of GROUPS) {
       const platforms = {};
-      for (const p of PLATFORMS) platforms[p.id] = { handle: "", url: "", connected: false };
+      for (const p of PLATFORMS) platforms[p.id] = emptyPlatform();
       groups[g.id] = {
         id: g.id,
         label: g.label,
@@ -134,6 +140,14 @@
         platforms,
       };
     }
+    groups.bci.platforms.instagram = connectedPlatform("@bcicapital", "https://www.instagram.com/bcicapital/");
+    groups.bci.platforms.facebook = connectedPlatform("@bciacquisitions", "https://www.facebook.com/bciacquisitions");
+    groups.bci.platforms.linkedin = connectedPlatform("BCI Capital", "https://www.linkedin.com/company/bci-capital/");
+    groups.bci.platforms.x = connectedPlatform("@bcicapitalio", "https://x.com/bcicapitalio");
+    groups.joe.platforms.tiktok = connectedPlatform("@joe.allen121", "https://www.tiktok.com/@joe.allen121");
+    groups.joe.platforms.facebook = connectedPlatform("Joe Allen", "https://www.facebook.com/profile.php?id=61595574287716");
+    groups.joe.platforms.linkedin = connectedPlatform("Joe Allen IV", "https://www.linkedin.com/in/joealleniv/");
+    groups.joe.platforms.x = connectedPlatform("@JoeAllenIV15", "https://x.com/JoeAllenIV15");
     return { groups };
   }
   function normalizeSocials(raw) {
@@ -144,11 +158,12 @@
       const group = next.groups[g.id];
       const plats = src.platforms && typeof src.platforms === "object" ? src.platforms : {};
       for (const p of PLATFORMS) {
-        const row = plats[p.id] || group.platforms[p.id];
+        const hasSaved = Object.prototype.hasOwnProperty.call(plats, p.id) && plats[p.id] != null;
+        const row = hasSaved ? plats[p.id] : group.platforms[p.id];
         group.platforms[p.id] = {
           handle: String(row.handle || "").trim(),
           url: String(row.url || "").trim(),
-          connected: Boolean(row.connected),
+          connected: Boolean(row.connected) || Boolean(String(row.handle || "").trim()) || Boolean(String(row.url || "").trim()),
         };
       }
       if (g.lockedBot) {
@@ -297,6 +312,12 @@
       if (Array.isArray(data.bots) && data.bots.length) state.bots = filterMarketingBotNames(data.bots);
       if (data.botBridge) state.botBridge = data.botBridge;
       if (data.me) state.me = data.me;
+      if (!state.botBridge) {
+        try {
+          const socials = await api("/api/studio/socials");
+          if (socials.botBridge) state.botBridge = socials.botBridge;
+        } catch { /* state payload is enough when present */ }
+      }
     } catch {
       try {
         const me = await api("/api/me");
@@ -534,12 +555,18 @@
           </label>
         </div>`;
       }).join("");
-      const bridgeLabel = state.botBridge
-        ? (state.botBridge.connected ? "Social Media Manager bridge: Connected" : "Social Media Manager bridge: Not connected")
-        : "Social Media Manager bridge status loads after sign-in";
+      const botConnected = g.lockedBot
+        ? true
+        : Boolean(data.bot || data.webhookUrl);
+      const bridgeLabel = g.lockedBot
+        ? "Social Media Manager: Connected"
+        : (state.botBridge
+          ? (state.botBridge.connected ? "Social Media Manager bridge: Connected" : "Social Media Manager bridge: Not connected")
+          : "Social Media Manager bridge status loads after sign-in");
       const botControl = g.lockedBot
         ? `<div class="studio-ops-bot-row"><p class="meta">Bot connection</p><strong>${g.lockedBot}</strong></div>
            <div class="studio-ops-test-row">
+             <label class="studio-ops-status ${botConnected ? "is-on" : ""}"><i></i>${botConnected ? "Connected" : "Not connected"}</label>
              <span class="meta">${escapeHtml(bridgeLabel)}</span>
              <button type="button" class="ghost" data-test-bot="${g.id}">Test Connection</button>
            </div>
@@ -722,6 +749,7 @@
     try {
       const data = await api("/api/studio/socials", { method: "POST", body: JSON.stringify({ socials: state.socials }) });
       if (data.socials) { state.socials = normalizeSocials(data.socials); saveJson(LS_SOCIALS, state.socials); }
+      if (data.botBridge) state.botBridge = data.botBridge;
       return data.persisted ? "Saved to the studio." : "Saved on this device. Studio sync will retry.";
     } catch {
       return "Saved on this device.";
