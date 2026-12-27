@@ -79,9 +79,11 @@
     postCaption: "",
     postCaptionEdited: false,
     postCaptionOpen: false,
-    postAccountGroup: "bci",
+    postAccountGroup: "",
+    postAccountChosen: false,
     postPlatforms: null,
     postScheduleOpen: false,
+    postWhenNow: true,
     postDate: "",
     postTime: "",
     chatOpen: true,
@@ -91,6 +93,8 @@
     videoWorkActive: false,
     botDetailsOpen: false,
     phonePreview: null,
+    pointerBusy: false,
+    stickChatBottom: false,
     chatDraft: "",
     clips: [],
     notice: "",
@@ -523,29 +527,18 @@
       header,
       pill,
       showTimer: live,
-      expanded: live || state.botDetailsOpen,
+      expanded: false,
     };
   }
   function liveBotProgressHtml(thread) {
     const model = liveProgressModel(thread);
-    const chips = (model.bots || []).map((bot) => {
-      const done = String(bot.status || "").toLowerCase() === "done";
-      const working = String(bot.status || "").toLowerCase() === "working";
-      return `<span class="studio-ops-bot-lane${working ? " is-working" : ""}${done ? " is-done" : ""}" title="${escapeAttr((bot.role || "") + " · " + (bot.status || ""))}">
-        <strong>${escapeHtml(bot.name || "")}</strong>
-        <em>${escapeHtml(bot.role || "")}</em>
-        <i>${escapeHtml(bot.status || "Standby")}</i>
-      </span>`;
-    }).join("");
-    return `<div class="studio-ops-live-progress${model.expanded ? " is-expanded" : ""}" id="studio-ops-live-progress">
-      <button type="button" class="studio-ops-status-pill${model.live ? " is-live" : ""}" id="studio-ops-bot-details" aria-expanded="${model.expanded ? "true" : "false"}">
-        <i></i>
-        <span>${escapeHtml(model.pill)}</span>
-        <em>${model.expanded ? "Hide details" : "Show details"}</em>
-      </button>
-      ${model.expanded ? `<div class="studio-ops-live-bar" aria-hidden="true"><span style="width:${model.progress}%"></span></div>
-      <div class="studio-ops-bot-lanes">${chips}</div>` : ""}
-    </div>`;
+    if (!model.live && !isAwaitingReply()) return "";
+    const label = model.live ? "Working" : "Waiting";
+    return `<span class="studio-ops-status-chip${model.live ? " is-live" : ""}" id="studio-ops-chat-status"><i></i>${escapeHtml(label)}</span>`;
+  }
+  function backgroundRenderPanel() {
+    if (state.pointerBusy || chatRenderLocked()) return;
+    renderPanel();
   }
   function clipStatusLabel(clip) {
     if (!clip || clip.id === GENERAL_CLIP_ID) return "";
@@ -682,12 +675,31 @@
   }
   function ensurePostClip() {
     const clips = postClips();
-    if (!state.postClipId || !clips.some((c) => c.id === state.postClipId)) {
-      const preferred = newestReadyClip(clips) || clips.find((c) => c.id === state.chatClipId) || clips[1] || clips[0];
-      state.postClipId = preferred.id;
-      state.postClipTitle = preferred.title;
+    if (state.postClipId && !clips.some((c) => c.id === state.postClipId)) {
+      state.postClipId = "";
+      state.postClipTitle = "";
     }
     return clips;
+  }
+  function postAccountLabel(groupId) {
+    if (groupId === "bci") return "BCI Company";
+    if (groupId === "joe") return "Joe";
+    if (groupId === "samuel") return "Samuel";
+    if (groupId === "casey") return "Casey";
+    return (GROUPS.find((g) => g.id === groupId) || {}).label || "Account";
+  }
+  function clipAlreadyPosted(clip) {
+    if (!clip) return false;
+    return (state.posts || []).some((post) => {
+      const status = String(post.status || post.dispatchStatus || "").toLowerCase();
+      const active = ["queued", "scheduled", "dispatched", "posted"].includes(status) || Boolean(post.scheduledFor || post.scheduledAt);
+      if (!active) return false;
+      const postClip = String(post.clipId || "");
+      return postClip === clip.id || postClip === clip.workspaceId || clipIdFromTitle(post.clipTitle) === clip.id;
+    });
+  }
+  function unpostedPostClips() {
+    return collectClips({ allowEmpty: true }).filter((clip) => clip && clip.id !== TEXT_POST_ID && !clipAlreadyPosted(clip));
   }
   function clipByAnyId(id) {
     const key = String(id || "").trim();
@@ -702,17 +714,58 @@
     if (clip && clip.downloadUrl) return clip.downloadUrl;
     return fallback || videoUrlForClip(clip);
   }
+  function stableMediaKey(url) {
+    const raw = String(url || "").trim();
+    if (!raw) return "";
+    try {
+      const parsed = new URL(raw, location.href);
+      return parsed.origin + parsed.pathname;
+    } catch {
+      return raw.split("#")[0].split("?")[0];
+    }
+  }
+  function playableMediaUrl(url) {
+    const raw = String(url || "").trim();
+    if (!raw) return "";
+    if (/^(https?:|blob:|data:)/i.test(raw)) return raw;
+    if (raw.startsWith("//")) return location.protocol + raw;
+    if (/^\/api\/(?:bot\/)?clips\//i.test(raw)) return "";
+    if (raw.startsWith("/")) return raw;
+    return "";
+  }
+  function threadSignature(thread) {
+    return (Array.isArray(thread) ? thread : []).map((msg) => [
+      (msg && msg.id) || "",
+      (msg && msg.role) || "",
+      (msg && msg.message) || "",
+      (msg && msg.videoClipId) || "",
+      stableMediaKey(msg && (msg.videoUrl || msg.editedUrl) || ""),
+      (msg && msg.caption) || "",
+      (msg && msg.createdAt) || "",
+      (msg && msg.status) || "",
+    ].join("\u001f")).join("\u001e");
+  }
+  function threadNearBottom(threadEl) {
+    if (!threadEl) return true;
+    return (threadEl.scrollHeight - threadEl.scrollTop - threadEl.clientHeight) <= 64;
+  }
+  function chatRenderLocked() {
+    return Boolean(state.phonePreview && state.phonePreview.url);
+  }
   function messageVideo(msg) {
     if (!msg) return null;
     const clip = clipByAnyId(msg.videoClipId || "");
-    const url = String(msg.videoUrl || msg.editedUrl || videoUrlForClip(clip) || "").trim();
+    const live = playableMediaUrl(videoUrlForClip(clip));
+    const stored = playableMediaUrl(msg.videoUrl || msg.editedUrl || "");
+    const url = live || stored;
     if (!url) return null;
     return {
       url,
-      downloadUrl: downloadUrlForClip(clip, url),
+      downloadUrl: playableMediaUrl(downloadUrlForClip(clip, url)) || url,
       caption: msg.caption || "",
       title: (clip && clip.title) || msg.clipTitle || "Video",
       mime: (clip && clip.mime) || "",
+      clipId: (clip && (clip.workspaceId || clip.id)) || msg.videoClipId || "",
     };
   }
   function videoCardHtml(video, opts) {
@@ -723,8 +776,8 @@
     const media = isImage
       ? `<img class="studio-ops-video-media" src="${escapeAttr(video.url)}" alt="${escapeAttr(video.title || "Video")}">`
       : `<video class="studio-ops-video-media" src="${escapeAttr(video.url)}" playsinline preload="metadata" controlslist="nofullscreen"></video>`;
-    return `<div class="studio-ops-video-card${compact ? " is-compact" : ""}" data-phone-preview="${escapeAttr(video.url)}" data-phone-download="${escapeAttr(video.downloadUrl || video.url)}" data-phone-title="${escapeAttr(video.title || "Video")}" data-phone-mime="${escapeAttr(mime)}">
-      <div class="studio-ops-video-hit" data-phone-open>
+    return `<div class="studio-ops-video-card${compact ? " is-compact" : ""}" data-phone-preview="${escapeAttr(video.url)}" data-phone-download="${escapeAttr(video.downloadUrl || video.url)}" data-phone-title="${escapeAttr(video.title || "Video")}" data-phone-mime="${escapeAttr(mime)}" data-phone-clip="${escapeAttr(video.clipId || "")}">
+      <div class="studio-ops-video-hit" data-phone-open role="button" tabindex="0" aria-label="Watch video">
         ${media}
       </div>
       ${video.caption ? `<p class="studio-ops-video-caption">${escapeHtml(video.caption)}</p>` : ""}
@@ -752,27 +805,36 @@
       </div>
     </div>`;
   }
+  function previewFromCard(card) {
+    const clip = clipByAnyId(card.getAttribute("data-phone-clip") || "");
+    const live = playableMediaUrl(videoUrlForClip(clip));
+    const stored = playableMediaUrl(card.getAttribute("data-phone-preview") || "");
+    const url = live || stored;
+    const downloadUrl = playableMediaUrl(card.getAttribute("data-phone-download") || "")
+      || playableMediaUrl(downloadUrlForClip(clip, url))
+      || url;
+    return {
+      url,
+      downloadUrl,
+      title: card.getAttribute("data-phone-title") || (clip && clip.title) || "Video",
+      mime: card.getAttribute("data-phone-mime") || (clip && clip.mime) || "",
+    };
+  }
   function closePhonePreview() {
+    const wasOpen = Boolean(state.phonePreview);
     state.phonePreview = null;
     const modal = document.getElementById("studio-ops-phone-modal");
     if (modal) modal.remove();
     document.body.classList.remove("studio-ops-phone-open");
+    if (wasOpen && state.view === "chat") renderPanel();
   }
   function openPhonePreview(card) {
     if (!card) return;
-    state.phonePreview = {
-      url: card.getAttribute("data-phone-preview") || "",
-      downloadUrl: card.getAttribute("data-phone-download") || "",
-      title: card.getAttribute("data-phone-title") || "Video",
-      mime: card.getAttribute("data-phone-mime") || "",
-    };
-    closePhonePreview();
-    state.phonePreview = {
-      url: card.getAttribute("data-phone-preview") || "",
-      downloadUrl: card.getAttribute("data-phone-download") || "",
-      title: card.getAttribute("data-phone-title") || "Video",
-      mime: card.getAttribute("data-phone-mime") || "",
-    };
+    const preview = previewFromCard(card);
+    if (!preview.url) return;
+    const existing = document.getElementById("studio-ops-phone-modal");
+    if (existing) existing.remove();
+    state.phonePreview = preview;
     document.body.insertAdjacentHTML("beforeend", phonePreviewHtml());
     document.body.classList.add("studio-ops-phone-open");
     const modal = document.getElementById("studio-ops-phone-modal");
@@ -789,14 +851,26 @@
     }
   }
   function bindPhonePreview(host) {
-    (host || document).querySelectorAll("[data-phone-preview]").forEach((card) => {
-      card.querySelectorAll("[data-phone-open]").forEach((btn) => {
-        btn.addEventListener("click", (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          openPhonePreview(card);
-        });
-      });
+    const root = host || document;
+    if (root.dataset && root.dataset.phoneBound === "1") return;
+    if (root.dataset) root.dataset.phoneBound = "1";
+    root.addEventListener("click", (e) => {
+      const opener = e.target.closest && e.target.closest("[data-phone-open]");
+      if (!opener || (root !== document && !root.contains(opener))) return;
+      const card = opener.closest("[data-phone-preview]");
+      if (!card) return;
+      e.preventDefault();
+      e.stopPropagation();
+      openPhonePreview(card);
+    });
+    root.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      const opener = e.target.closest && e.target.closest("[data-phone-open]");
+      if (!opener || opener.tagName === "BUTTON" || (root !== document && !root.contains(opener))) return;
+      const card = opener.closest("[data-phone-preview]");
+      if (!card) return;
+      e.preventDefault();
+      openPhonePreview(card);
     });
   }
 
@@ -871,6 +945,7 @@
     renderChat();
     injectPostThisVideo();
     if (view === "chat") {
+      state.stickChatBottom = true;
       void refreshChatHistory();
       startLiveProgress();
     } else {
@@ -1088,10 +1163,10 @@
       return;
     }
     host.hidden = false;
+    if (state.view === "chat" && chatRenderLocked() && host.dataset.view === "chat" && host.innerHTML) return;
     const samuelBot = (state.socials.groups.samuel && state.socials.groups.samuel.bot) || "";
     const caseyBot = (state.socials.groups.casey && state.socials.groups.casey.bot) || "";
     const thread = state.edits[state.chatClipId] || [];
-    const lastMsg = thread[thread.length - 1] || {};
     const signature = [
       state.view,
       state.notice || "",
@@ -1105,8 +1180,7 @@
       JSON.stringify(state.testResults || {}),
       JSON.stringify(state.testFailed || {}),
       state.chatClipId || "",
-      String(thread.length),
-      lastMsg.id || lastMsg.createdAt || "",
+      threadSignature(thread),
       chatClips().map((c) => c.id).join(","),
       state.listening ? "1" : "0",
       state.pendingAttach ? (state.pendingAttach.name + ":" + state.pendingAttach.size + ":" + state.pendingAttach.folder) : "",
@@ -1114,22 +1188,29 @@
       state.attachError || "",
       state.uploadBusy ? "1" : "0",
       clipStatusLabel(selectedChatClip()),
-      clipPreviewUrl(selectedChatClip()),
+      stableMediaKey(clipPreviewUrl(selectedChatClip())),
       liveProgressModel(state.edits[state.chatClipId] || []).header,
       state.postCaption || "",
-      state.postCaptionOpen ? "1" : "0",
       state.postAccountGroup || "",
+      state.postAccountChosen ? "1" : "0",
       (state.postPlatforms || []).join(","),
-      state.postScheduleOpen ? "1" : "0",
+      state.postWhenNow ? "1" : "0",
+      state.postDate || "",
+      state.postTime || "",
+      stableMediaKey(clipPreviewUrl(currentPostClip())),
       liveProgressModel(state.edits[state.chatClipId] || []).live ? "1" : "0",
-      state.botDetailsOpen ? "1" : "0",
       isAwaitingReply() ? "1" : "0",
-      String((state.botJobs && state.botJobs[0] && (state.botJobs[0].updated_at || state.botJobs[0].status)) || ""),
+      String((state.botJobs && state.botJobs[0] && (state.botJobs[0].status || state.botJobs[0].progress)) || ""),
     ].join("|");
     if (host.dataset.view === state.view && host.dataset.sig === signature && host.innerHTML) return;
     const draftEl = host.querySelector("#studio-ops-chat-input");
     if (draftEl) state.chatDraft = draftEl.value;
     const chatInputFocused = Boolean(draftEl && document.activeElement === draftEl);
+    const prevThread = host.querySelector("#studio-ops-thread");
+    const prevScroll = prevThread ? prevThread.scrollTop : 0;
+    const stickToBottom = Boolean(state.stickChatBottom) || threadNearBottom(prevThread);
+    const stage = document.querySelector(".stage");
+    const prevStageScroll = stage ? stage.scrollTop : 0;
     host.dataset.view = state.view;
     host.dataset.sig = signature;
     if (state.view === "socials") host.innerHTML = socialsHtml();
@@ -1140,14 +1221,8 @@
       bindChat(host);
       const threadEl = host.querySelector("#studio-ops-thread");
       if (threadEl) {
-        const showLatest = () => {
-          const cards = threadEl.querySelectorAll(".studio-ops-video-card");
-          const lastCard = cards[cards.length - 1];
-          if (lastCard) lastCard.scrollIntoView({ block: "nearest", inline: "nearest" });
-          else threadEl.scrollTop = threadEl.scrollHeight;
-        };
-        showLatest();
-        requestAnimationFrame(showLatest);
+        threadEl.scrollTop = stickToBottom ? threadEl.scrollHeight : prevScroll;
+        state.stickChatBottom = false;
       }
       const input = host.querySelector("#studio-ops-chat-input");
       if (input) {
@@ -1158,6 +1233,8 @@
           state.refocusChat = false;
         }
       }
+    } else if (stage) {
+      stage.scrollTop = prevStageScroll;
     }
   }
 
@@ -1313,7 +1390,10 @@
     }).map((p) => p.id);
   }
   function ensurePostAccounts() {
-    if (!GROUPS.some((g) => g.id === state.postAccountGroup)) state.postAccountGroup = "bci";
+    if (!state.postAccountChosen || !GROUPS.some((g) => g.id === state.postAccountGroup)) {
+      state.postPlatforms = Array.isArray(state.postPlatforms) ? state.postPlatforms : [];
+      return state.postPlatforms;
+    }
     const connected = connectedPlatformIds(state.postAccountGroup);
     if (!Array.isArray(state.postPlatforms)) {
       state.postPlatforms = connected.slice();
@@ -1322,80 +1402,83 @@
     }
     return state.postPlatforms;
   }
+  function postPreviewHtml(clip) {
+    if (!clip || clip.id === TEXT_POST_ID) return "";
+    const thumb = playableMediaUrl(clip.thumbUrl || "");
+    const video = playableMediaUrl(videoUrlForClip(clip));
+    if (thumb) {
+      return `<img class="studio-ops-post-thumb" src="${escapeAttr(thumb)}" alt="${escapeAttr(clip.title || "Video preview")}">`;
+    }
+    if (video) {
+      return `<video class="studio-ops-post-thumb" src="${escapeAttr(video)}" muted playsinline preload="metadata"></video>`;
+    }
+    return `<div class="studio-ops-post-thumb is-empty">Preview unavailable</div>`;
+  }
   function postHtml() {
-    const clips = ensurePostClip();
+    ensurePostClip();
     ensurePostAccounts();
-    const selectedClip = clips.find((c) => c.id === state.postClipId) || currentPostClip();
-    const previewUrl = videoUrlForClip(selectedClip);
+    const unposted = unpostedPostClips();
+    const selectedClip = unposted.find((c) => c.id === state.postClipId) || (state.postClipId ? currentPostClip() : null);
     const posts = (state.posts || []).slice(0, 8).map((p) => `<div class="studio-ops-post">
         <strong>${escapeHtml(p.clipTitle || p.accountLabel || "Post")}</strong>
         <div class="meta">${escapeHtml(postStatusText(p))}${p.scheduledFor || p.scheduledAt ? " · " + new Date(p.scheduledFor || p.scheduledAt).toLocaleString() : ""}</div>
-        ${canRetryPost(p) ? `<button type="button" class="ghost" data-retry-post="${escapeAttr(p.id)}">Retry Dispatch</button>` : ""}
-      </div>`).join("") || `<p class="studio-ops-empty">No queued posts yet.</p>`;
+        ${canRetryPost(p) ? `<button type="button" class="ghost" data-retry-post="${escapeAttr(p.id)}">Retry</button>` : ""}
+      </div>`).join("") || `<p class="studio-ops-empty">No posts yet.</p>`;
     const warning = state.postWarning
       ? `<div class="studio-ops-warning" id="studio-ops-post-warning">${escapeHtml(state.postWarning)} <button type="button" class="ghost" id="studio-ops-open-socials">Open Socials &amp; Bots</button></div>`
       : "";
-    const groupPills = GROUPS.map((g) => {
-      const on = state.postAccountGroup === g.id;
-      const connected = groupIsConnected(g.id);
-      return `<button type="button" class="studio-ops-pill${on ? " is-on" : ""}" data-post-group="${g.id}">
-        <strong>${escapeHtml(g.label)}</strong>
-        <span>${connected ? "Connected" : "Disconnected"}</span>
+    const accountCards = GROUPS.map((g) => {
+      const on = state.postAccountChosen && state.postAccountGroup === g.id;
+      return `<button type="button" class="studio-ops-account-card${on ? " is-on" : ""}" data-post-group="${g.id}">
+        <strong>${escapeHtml(postAccountLabel(g.id))}</strong>
       </button>`;
     }).join("");
+    const videoCards = unposted.map((clip) => {
+      const on = state.postClipId === clip.id;
+      const thumb = playableMediaUrl(clip.thumbUrl || "");
+      const video = playableMediaUrl(videoUrlForClip(clip));
+      const media = thumb
+        ? `<img src="${escapeAttr(thumb)}" alt="">`
+        : (video ? `<video src="${escapeAttr(video)}" muted playsinline preload="metadata"></video>` : `<span>No preview</span>`);
+      return `<button type="button" class="studio-ops-video-pick${on ? " is-on" : ""}" data-post-clip="${escapeAttr(clip.id)}">
+        <span class="studio-ops-video-pick-media">${media}</span>
+        <strong>${escapeHtml(clip.title)}</strong>
+      </button>`;
+    }).join("") || `<p class="studio-ops-empty">Every video has already been posted or scheduled.</p>`;
     const group = state.socials?.groups?.[state.postAccountGroup] || {};
-    const platformPills = PLATFORMS.map((p) => {
+    const platformBoxes = PLATFORMS.map((p) => {
       const row = (group.platforms && group.platforms[p.id]) || {};
       const connected = Boolean(row.connected) || Boolean(String(row.handle || "").trim()) || Boolean(String(row.url || "").trim());
-      const on = state.postPlatforms.includes(p.id);
-      return `<button type="button" class="studio-ops-pill${on ? " is-on" : ""}${connected ? "" : " is-off"}" data-post-platform="${p.id}" ${connected ? "" : "disabled"}>
+      const on = (state.postPlatforms || []).includes(p.id);
+      return `<button type="button" class="studio-ops-platform-box${on ? " is-on" : ""}${connected ? "" : " is-off"}" data-post-platform="${p.id}" ${connected ? "" : "disabled"}>
         <strong>${escapeHtml(p.label)}</strong>
-        <span>${connected ? "Connected" : "Disconnected"}</span>
+        <span>${connected ? (on ? "Selected" : "Tap to select") : "Not connected"}</span>
       </button>`;
     }).join("");
+    const showRest = state.postAccountChosen;
+    const showSocials = showRest && Boolean(state.postClipId);
     return `<div class="panel studio-ops-post-view">
         <h2>Post &amp; Schedule</h2>
-        <p class="studio-ops-chat-sub">Pick a video, tap accounts, then Post Now or Schedule. Nothing goes out until you click.</p>
         ${warning}
         <section class="studio-ops-step">
-          <h3>1. Video</h3>
-          <label class="meta studio-ops-chat-picker">Ready video
-            <select id="studio-ops-clip">
-              ${clips.map((c) => `<option value="${escapeAttr(c.id)}" ${c.id === state.postClipId ? "selected" : ""}>${escapeHtml(c.title)}</option>`).join("")}
-            </select>
-          </label>
-          ${previewUrl ? videoCardHtml({ url: previewUrl, downloadUrl: downloadUrlForClip(selectedClip, previewUrl), title: selectedClip.title, mime: selectedClip.mime }, { compact: true }) : `<p class="studio-ops-empty">No video selected yet.</p>`}
-          <label class="meta studio-ops-link-row" id="studio-ops-link-row" ${state.postClipId === TEXT_POST_ID ? "" : "hidden"}>Link (optional)
-            <input id="studio-ops-link" placeholder="https://">
-          </label>
+          <h3>1. Account</h3>
+          <div class="studio-ops-account-grid" id="studio-ops-account-pills">${accountCards}</div>
+        </section>
+        ${showRest ? `<section class="studio-ops-step">
+          <h3>2. Unposted video</h3>
+          <div class="studio-ops-video-grid" id="studio-ops-video-picks">${videoCards}</div>
+        </section>` : ""}
+        ${showSocials ? `<section class="studio-ops-step">
+          <h3>3. Socials</h3>
+          <div class="studio-ops-platform-grid" id="studio-ops-platform-picks">${platformBoxes}</div>
         </section>
         <section class="studio-ops-step">
-          <div class="studio-ops-step-head">
-            <h3>2. Accounts</h3>
-            <button type="button" class="ghost" id="studio-ops-select-connected">Select all connected</button>
+          <h3>4. Time &amp; Submit</h3>
+          <div class="studio-ops-when-toggle">
+            <button type="button" class="studio-ops-pill${state.postWhenNow ? " is-on" : ""}" id="studio-ops-when-now">Now</button>
+            <button type="button" class="studio-ops-pill${state.postWhenNow ? "" : " is-on"}" id="studio-ops-when-later">Schedule</button>
           </div>
-          <div class="studio-ops-pill-row" id="studio-ops-account-pills">${groupPills}</div>
-          <div class="studio-ops-pill-row" id="studio-ops-platform-picks">${platformPills}</div>
-        </section>
-        <section class="studio-ops-step">
-          <div class="studio-ops-caption-head">
-            <h3>3. Caption &amp; Action</h3>
-            <button type="button" class="ghost" id="studio-ops-edit-caption">${state.postCaptionOpen ? "Done" : "Edit"}</button>
-          </div>
-          <div class="studio-ops-caption-box">
-            <span class="meta">Auto-written by Command Studio</span>
-            <p class="studio-ops-caption-preview" id="studio-ops-caption-preview">${escapeHtml(ensurePostCaption())}</p>
-            <label class="meta studio-ops-caption-edit" ${state.postCaptionOpen ? "" : "hidden"}>Caption
-              <textarea id="studio-ops-caption">${escapeHtml(ensurePostCaption())}</textarea>
-            </label>
-          </div>
-          <div class="row-actions">
-            ${state.postScheduleOpen ? "" : `<button type="button" class="amber-btn" id="studio-ops-post-now">Post Now</button>`}
-            <button type="button" class="${state.postScheduleOpen ? "amber-btn" : "ghost"}" id="studio-ops-schedule">${state.postScheduleOpen ? "Confirm Schedule" : "Schedule"}</button>
-            ${state.postScheduleOpen ? `<button type="button" class="ghost" id="studio-ops-schedule-cancel">Cancel</button>` : ""}
-            <span class="meta" id="studio-ops-post-note">${escapeHtml(state.notice || "")}</span>
-          </div>
-          <div class="form-grid studio-ops-schedule-fields" ${state.postScheduleOpen ? "" : "hidden"}>
+          <div class="form-grid studio-ops-schedule-fields" ${state.postWhenNow ? "hidden" : ""}>
             <label class="meta">Date
               <input type="date" id="studio-ops-date" value="${escapeAttr(state.postDate || "")}">
             </label>
@@ -1403,11 +1486,16 @@
               <input type="time" id="studio-ops-time" value="${escapeAttr(state.postTime || "")}">
             </label>
           </div>
-        </section>
-        <section class="studio-ops-step">
-          <h3>Queued</h3>
+          <label class="meta studio-ops-caption-edit">Caption
+            <textarea id="studio-ops-caption">${escapeHtml(ensurePostCaption())}</textarea>
+          </label>
+          <button type="button" class="amber-btn studio-ops-submit" id="studio-ops-submit">Submit</button>
+          <p class="meta" id="studio-ops-post-note">${escapeHtml(state.notice || "Nothing goes out until you tap Submit.")}</p>
+        </section>` : ""}
+        <details class="studio-ops-post-log">
+          <summary>Posted &amp; scheduled</summary>
           <div class="studio-ops-post-list">${posts}</div>
-        </section>
+        </details>
       </div>`;
   }
 
@@ -1435,8 +1523,21 @@
     });
     host.querySelectorAll("[data-post-group]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        state.postAccountGroup = btn.getAttribute("data-post-group") || "bci";
+        state.postAccountGroup = btn.getAttribute("data-post-group") || "";
+        state.postAccountChosen = Boolean(state.postAccountGroup);
         state.postPlatforms = connectedPlatformIds(state.postAccountGroup);
+        host.dataset.sig = "";
+        renderPanel();
+      });
+    });
+    host.querySelectorAll("[data-post-clip]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const clipId = btn.getAttribute("data-post-clip") || "";
+        const clip = unpostedPostClips().find((item) => item.id === clipId) || clipByAnyId(clipId);
+        state.postClipId = clipId;
+        state.postClipTitle = (clip && clip.title) || clipId;
+        state.postCaptionEdited = false;
+        state.postCaption = autoCaptionForClip(clip || currentPostClip());
         host.dataset.sig = "";
         renderPanel();
       });
@@ -1453,61 +1554,36 @@
         renderPanel();
       });
     });
-    const selectConnected = host.querySelector("#studio-ops-select-connected");
-    if (selectConnected) selectConnected.addEventListener("click", () => {
-      state.postPlatforms = connectedPlatformIds(state.postAccountGroup);
-      host.dataset.sig = "";
-      renderPanel();
-    });
-    const clip = host.querySelector("#studio-ops-clip");
-    if (clip) {
-      clip.addEventListener("change", () => {
-        state.postClipId = clip.value;
-        state.postClipTitle = clip.options[clip.selectedIndex] ? clip.options[clip.selectedIndex].textContent : "";
-        state.postCaptionEdited = false;
-        state.postCaption = autoCaptionForClip(currentPostClip());
-        const linkRow = host.querySelector("#studio-ops-link-row");
-        if (linkRow) linkRow.hidden = clip.value !== TEXT_POST_ID;
-        host.dataset.sig = "";
-        renderPanel();
-      });
-    }
-    const editCaption = host.querySelector("#studio-ops-edit-caption");
-    if (editCaption) editCaption.addEventListener("click", () => {
-      const captionEl = host.querySelector("#studio-ops-caption");
-      if (captionEl) {
-        state.postCaption = captionEl.value;
-        state.postCaptionEdited = true;
-      }
-      state.postCaptionOpen = !state.postCaptionOpen;
-      host.dataset.sig = "";
-      renderPanel();
-    });
     const captionEl = host.querySelector("#studio-ops-caption");
     if (captionEl) captionEl.addEventListener("input", () => {
       state.postCaption = captionEl.value;
       state.postCaptionEdited = true;
-      const preview = host.querySelector("#studio-ops-caption-preview");
-      if (preview) preview.textContent = captionEl.value;
     });
-    const postNow = host.querySelector("#studio-ops-post-now");
-    if (postNow) postNow.addEventListener("click", () => void submitPost(host, "post_now"));
-    const schedule = host.querySelector("#studio-ops-schedule");
-    if (schedule) schedule.addEventListener("click", () => {
+    const whenNow = host.querySelector("#studio-ops-when-now");
+    if (whenNow) whenNow.addEventListener("click", () => {
+      state.postWhenNow = true;
+      host.dataset.sig = "";
+      renderPanel();
+    });
+    const whenLater = host.querySelector("#studio-ops-when-later");
+    if (whenLater) whenLater.addEventListener("click", () => {
+      state.postWhenNow = false;
+      if (!state.postDate || !state.postTime) {
+        const later = new Date(Date.now() + 60 * 60 * 1000);
+        state.postDate = later.toISOString().slice(0, 10);
+        state.postTime = String(later.getHours()).padStart(2, "0") + ":" + String(later.getMinutes()).padStart(2, "0");
+      }
+      host.dataset.sig = "";
+      renderPanel();
+    });
+    const submit = host.querySelector("#studio-ops-submit");
+    if (submit) submit.addEventListener("click", () => {
       const dateEl = host.querySelector("#studio-ops-date");
       const timeEl = host.querySelector("#studio-ops-time");
       if (dateEl) state.postDate = dateEl.value;
       if (timeEl) state.postTime = timeEl.value;
-      if (!state.postScheduleOpen) {
-        state.postScheduleOpen = true;
-        host.dataset.sig = "";
-        renderPanel();
-        return;
-      }
-      void submitPost(host, "schedule");
+      void submitPost(host, state.postWhenNow ? "post_now" : "schedule");
     });
-    const scheduleCancel = host.querySelector("#studio-ops-schedule-cancel");
-    if (scheduleCancel) scheduleCancel.addEventListener("click", () => closeSchedulePanel());
     const dateEl = host.querySelector("#studio-ops-date");
     const timeEl = host.querySelector("#studio-ops-time");
     if (dateEl) dateEl.addEventListener("change", () => { state.postDate = dateEl.value; });
@@ -1619,10 +1695,21 @@
   }
 
   async function submitPost(host, action) {
-    const accountGroup = state.postAccountGroup || "bci";
-    const clipSel = host.querySelector("#studio-ops-clip");
-    const clipId = (clipSel && clipSel.value) || state.postClipId;
-    const clipTitle = (clipSel && clipSel.options[clipSel.selectedIndex] && clipSel.options[clipSel.selectedIndex].textContent) || state.postClipTitle || "Studio video";
+    if (!state.postAccountChosen || !state.postAccountGroup) {
+      state.notice = "Pick who is posting first.";
+      host.dataset.sig = "";
+      renderPanel();
+      return;
+    }
+    if (!state.postClipId) {
+      state.notice = "Pick an unposted video first.";
+      host.dataset.sig = "";
+      renderPanel();
+      return;
+    }
+    const accountGroup = state.postAccountGroup;
+    const clipId = state.postClipId;
+    const clipTitle = state.postClipTitle || "Studio video";
     const platforms = (state.postPlatforms || []).slice();
     const captionEl = host.querySelector("#studio-ops-caption");
     const caption = sanitizeStudioCaption((captionEl && captionEl.value) || state.postCaption || ensurePostCaption());
@@ -1813,18 +1900,19 @@
   }
   function threadVideoHtml(thread) {
     const clip = selectedChatClip();
-    const url = videoUrlForClip(clip);
+    const url = playableMediaUrl(videoUrlForClip(clip));
     if (!url) return "";
     const alreadyInThread = (thread || []).some((msg) => {
       const video = messageVideo(msg);
-      return video && video.url === url;
+      return video && (video.clipId === (clip.workspaceId || clip.id) || stableMediaKey(video.url) === stableMediaKey(url));
     });
     if (alreadyInThread) return "";
     return `<div class="studio-ops-bubble bot studio-ops-video-bubble">${videoCardHtml({
       url,
-      downloadUrl: downloadUrlForClip(clip, url),
+      downloadUrl: playableMediaUrl(downloadUrlForClip(clip, url)) || url,
       title: clip.title,
       mime: clip.mime,
+      clipId: clip.workspaceId || clip.id,
     })}<span class="meta">${escapeHtml(clip.title)}</span></div>`;
   }
   function pendingAttachHtml() {
@@ -1916,11 +2004,6 @@
         }
       });
     }
-    const details = host.querySelector("#studio-ops-bot-details");
-    if (details) details.addEventListener("click", () => {
-      state.botDetailsOpen = !state.botDetailsOpen;
-      refreshChatPanel();
-    });
     host.querySelectorAll("[data-chip]").forEach((chip) => {
       chip.addEventListener("click", () => {
         const field = host.querySelector("#studio-ops-chat-input");
@@ -2128,7 +2211,9 @@
       if (Array.isArray(workspace.clips)) {
         state.clips = workspace.clips.filter((clip) => clip && clip.title).map(mapWorkspaceClip);
       }
-      if (workspace.bot && Array.isArray(workspace.bot.jobs)) state.botJobs = workspace.bot.jobs;
+      if (workspace.bot && Array.isArray(workspace.bot.jobs) && workspace.bot.jobs.length) {
+        state.botJobs = workspace.bot.jobs;
+      }
     } catch { /* clip preview can stay on the last copy */ }
     try {
       const data = await api("/api/studio/edits");
@@ -2148,8 +2233,7 @@
     }
     const panel = document.getElementById("studio-ops-panel");
     if (panel && state.view === "chat" && !state.uploadBusy) {
-      panel.dataset.sig = "";
-      renderPanel();
+      backgroundRenderPanel();
     }
     if (state.view === "chat" && (!livePollTimer || isAwaitingReply())) startLiveProgress();
     if (state.view !== "chat") stopLiveProgress();
@@ -2193,6 +2277,7 @@
     state.videoWorkActive = Boolean(pendingName || isVideoWorkPrompt(message));
     state.liveProgressStartedAt = state.videoWorkActive ? Date.now() : 0;
     state.refocusChat = true;
+    state.stickChatBottom = true;
     startLiveProgress();
     const liveInput = document.querySelector("#studio-ops-chat-input");
     if (liveInput) {
@@ -2385,7 +2470,7 @@
       const panelFocused = panel && panel.contains(document.activeElement);
       if (state.view) {
         if (!panel || panel.hidden || (panel.dataset.view !== state.view && !panelFocused)) renderPanel();
-        else if (state.view === "chat" && !panelFocused) renderPanel();
+        else if (state.view === "chat" && !panelFocused) backgroundRenderPanel();
         else if (panel.parentElement !== stage) stage.appendChild(panel);
       } else if (panel && !panel.hidden) {
         renderPanel();
@@ -2402,6 +2487,11 @@
   function boot() {
     installMarketingBotFetchFilter();
     document.addEventListener("click", onDocClick, true);
+    document.addEventListener("pointerdown", () => { state.pointerBusy = true; }, true);
+    document.addEventListener("pointerup", () => {
+      window.setTimeout(() => { state.pointerBusy = false; }, 350);
+    }, true);
+    document.addEventListener("pointercancel", () => { state.pointerBusy = false; }, true);
     document.addEventListener("keydown", (e) => {
       if (e.key !== "Escape") return;
       if (state.phonePreview) {
@@ -2423,8 +2513,7 @@
         tick();
         const panel = document.getElementById("studio-ops-panel");
         if (panel && state.view && !socialsEditorBusy()) {
-          panel.dataset.sig = "";
-          renderPanel();
+          backgroundRenderPanel();
         }
         if (state.view === "chat") {
           void refreshChatHistory();
@@ -2474,8 +2563,7 @@
         const panel = document.getElementById("studio-ops-panel");
         if (!panel || !state.view || socialsEditorBusy()) return;
         if (state.view === "chat" && panel.contains(document.activeElement)) return;
-        panel.dataset.sig = "";
-        renderPanel();
+        backgroundRenderPanel();
       });
     }, 4000);
   }
