@@ -228,11 +228,44 @@ async function verifySupabaseJwt(token) {
   }
 }
 
+function isPrivilegedSupabaseKey(token) {
+  const value = String(token || "").trim();
+  if (!value) return false;
+  if (value.startsWith("sb_secret_")) return true;
+  const parts = value.split(".");
+  if (parts.length < 2) return false;
+  try {
+    const padded = parts[1].replace(/-/g, "+").replace(/_/g, "/") + "===".slice((parts[1].length + 3) % 4);
+    const payload = JSON.parse(atob(padded));
+    return Boolean(payload && payload.role === "service_role");
+  } catch {
+    return false;
+  }
+}
+
+function supabaseRestHeaders(token, extra = {}) {
+  const key = String(token || "").trim();
+  return {
+    apikey: isPrivilegedSupabaseKey(key) ? key : PUBLISHABLE_KEY,
+    authorization: "Bearer " + key,
+    "content-type": "application/json",
+    ...extra,
+  };
+}
+
+function safePersistDetail(text) {
+  return String(text || "")
+    .replace(/Bearer\s+\S+/gi, "Bearer [redacted]")
+    .replace(/sb_(?:secret|publishable)_[A-Za-z0-9._-]+/gi, "[redacted]")
+    .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "[redacted]")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 240);
+}
+
 async function sbRest(token, path, opts = {}) {
   const headers = {
-    apikey: PUBLISHABLE_KEY,
-    authorization: "Bearer " + token,
-    "content-type": "application/json",
+    ...supabaseRestHeaders(token),
     ...(opts.headers || {}),
   };
   const res = await fetch(SUPABASE_URL + "/rest/v1" + path, {
@@ -1095,7 +1128,7 @@ function studioStateFromJobPayload(payload) {
 async function readStudioStateFromStorage(token) {
   try {
     const res = await fetch(`${SUPABASE_URL}/storage/v1/object/authenticated/${BUCKET}/${STUDIO_STATE_PATH}`, {
-      headers: { apikey: PUBLISHABLE_KEY, authorization: "Bearer " + token },
+      headers: supabaseRestHeaders(token),
     });
     if (!res.ok) return null;
     const data = await res.json().catch(() => null);
@@ -1110,9 +1143,7 @@ async function writeStudioStateToStorage(token, state) {
     const res = await fetch(`${SUPABASE_URL}/storage/v1/object/${BUCKET}/${STUDIO_STATE_PATH}`, {
       method: "POST",
       headers: {
-        apikey: PUBLISHABLE_KEY,
-        authorization: "Bearer " + token,
-        "content-type": "application/json",
+        ...supabaseRestHeaders(token),
         "x-upsert": "true",
       },
       body: JSON.stringify(state),
@@ -1156,8 +1187,9 @@ async function writeStudioStateToBotJobs(token, state) {
         headers: { Prefer: "resolution=merge-duplicates,return=representation" },
         body: row,
       });
-      if (Array.isArray(saved) ? saved.length > 0 : Boolean(saved)) return true;
-      if (await studioStateRowSaved(token)) return true;
+      if (Array.isArray(saved) ? saved.length > 0 : Boolean(saved)) return { ok: true, detail: "" };
+      if (await studioStateRowSaved(token)) return { ok: true, detail: "" };
+      lastError = "Supabase REST upsert returned no studio-state-v1 row";
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
     }
@@ -1173,14 +1205,15 @@ async function writeStudioStateToBotJobs(token, state) {
           updated_at: state.updatedAt,
         },
       });
-      if (Array.isArray(patched) ? patched.length > 0 : Boolean(patched)) return true;
-      if (await studioStateRowSaved(token)) return true;
+      if (Array.isArray(patched) ? patched.length > 0 : Boolean(patched)) return { ok: true, detail: "" };
+      if (await studioStateRowSaved(token)) return { ok: true, detail: "" };
+      lastError = lastError || "Supabase REST patch returned no studio-state-v1 row";
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
     }
   }
   if (lastError) console.error("studio-state-v1 persist failed", lastError.slice(0, 240));
-  return false;
+  return { ok: false, detail: safePersistDetail(lastError || "studio-state-v1 upsert failed") };
 }
 
 async function readStudioStateFromTable(token) {
@@ -1200,7 +1233,7 @@ async function writeStudioStateToTable(token, state) {
       headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
       body: { id: "default", payload: state, updated_at: state.updatedAt, updated_by: state.updatedBy },
     });
-    return true;
+    return { ok: true, detail: "" };
   } catch {
     try {
       const patched = await sbRest(token, "/command_studio_ops?id=eq.default", {
@@ -1208,7 +1241,7 @@ async function writeStudioStateToTable(token, state) {
         headers: { Prefer: "return=representation" },
         body: { payload: state, updated_at: state.updatedAt, updated_by: state.updatedBy },
       });
-      if (Array.isArray(patched) ? patched.length > 0 : Boolean(patched)) return true;
+      if (Array.isArray(patched) ? patched.length > 0 : Boolean(patched)) return { ok: true, detail: "" };
     } catch {
       // command_studio_ops is optional until the table exists
     }
@@ -1236,9 +1269,14 @@ async function saveStudioState(token, actor, next) {
   state.updatedAt = new Date().toISOString();
   state.updatedBy = actor?.actor || actor?.displayName || null;
   studioMemoryState = state;
-  const tableOk = await writeStudioStateToTable(token, state);
+  const table = await writeStudioStateToTable(token, state);
   const storageOk = await writeStudioStateToStorage(token, state);
-  return { state, persisted: Boolean(tableOk || storageOk) };
+  const persisted = Boolean(table.ok || storageOk);
+  return {
+    state,
+    persisted,
+    detail: persisted ? "" : (table.detail || "studio-state-v1 write failed"),
+  };
 }
 
 const GENERAL_EDIT_CLIP_ID = "general-new-video";
@@ -1486,20 +1524,32 @@ function studioStateHasReply(state, expected) {
 
 async function saveStudioStateForBot(botToken, actor, next, env, expectedReply) {
   const service = studioServiceToken(env);
+  const errors = [];
+
   if (service) {
     const saved = await saveStudioState(service, actor, next);
-    if (saved.persisted) return saved;
+    if (saved.persisted) {
+      if (!expectedReply) return saved;
+      try {
+        const verified = await loadStudioState(service);
+        if (studioStateHasReply(verified, expectedReply)) {
+          return { state: verified, persisted: true, detail: "" };
+        }
+        errors.push("studio-state-v1 write succeeded but the reply was not readable");
+      } catch (err) {
+        errors.push(err instanceof Error ? err.message : String(err));
+      }
+    } else {
+      errors.push(saved.detail || "privileged studio-state-v1 write failed");
+    }
+  } else {
+    errors.push("Worker has no SUPABASE_SERVICE_ROLE_KEY, so the bot callback cannot use the founder studio-state-v1 upsert");
   }
 
   const state = mergeStudioState(next);
   state.updatedAt = new Date().toISOString();
   state.updatedBy = actor?.actor || actor?.displayName || "Command Studio";
   studioMemoryState = state;
-
-  if (service) {
-    const tableOk = await writeStudioStateToTable(service, state);
-    if (tableOk) return { state, persisted: true };
-  }
 
   const bridgeStatuses = ["completed", "running", "queued", "failed"];
   const attempts = [];
@@ -1530,21 +1580,33 @@ async function saveStudioStateForBot(botToken, actor, next, env, expectedReply) 
         body: JSON.stringify(attempt.body),
       });
       if (!res.ok) {
-        lastError = `bridge ${attempt.method} ${res.status}`;
+        const txt = await res.text().catch(() => "");
+        lastError = `bridge ${attempt.method} HTTP ${res.status}${txt ? ": " + txt.slice(0, 120) : ""}`;
         continue;
       }
-      if (!expectedReply) return { state, persisted: true };
       const fromBridge = await readStudioStateFromBridge(botToken);
-      if (!fromBridge || studioStateHasReply(fromBridge, expectedReply)) {
-        return { state, persisted: true };
+      if (!expectedReply || (fromBridge && studioStateHasReply(fromBridge, expectedReply))) {
+        if (service) {
+          const verified = await loadStudioState(service);
+          if (!expectedReply || studioStateHasReply(verified, expectedReply)) {
+            return { state: verified, persisted: true, detail: "" };
+          }
+          lastError = "bridge write returned ok but founder studio-state-v1 did not contain the reply";
+          continue;
+        }
+        if (fromBridge && (!expectedReply || studioStateHasReply(fromBridge, expectedReply))) {
+          return { state: fromBridge, persisted: true, detail: "" };
+        }
       }
       lastError = "bridge write returned ok but studio-state-v1 did not contain the reply";
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
     }
   }
-  if (lastError) console.error("bot studio-state persist failed", lastError.slice(0, 240));
-  return { state, persisted: false };
+  if (lastError) errors.push(lastError);
+  const detail = safePersistDetail(errors.filter(Boolean).join(" · ") || "studio-state-v1 persist failed");
+  console.error("bot studio-state persist failed", detail);
+  return { state, persisted: false, detail };
 }
 
 async function handleBotEdits(request, env, url, path, method) {
@@ -1619,7 +1681,13 @@ async function handleBotEdits(request, env, url, path, method) {
       env,
       { clipId, id: botMsg.id },
     );
-    if (!saved.persisted) return json({ error: "Could not persist Video Edit Chat reply", persisted: false }, 503);
+    if (!saved.persisted) {
+      return json({
+        error: "Could not persist Video Edit Chat reply",
+        persisted: false,
+        detail: saved.detail || "studio-state-v1 write failed",
+      }, 503);
+    }
     return json({
       ok: true,
       thread: saved.state.edits[clipId],
@@ -2548,14 +2616,20 @@ export default {
               timestamp: new Date().toISOString(),
             });
           }
-          const connected = true;
+          const extraFailed = Boolean(extraUrl) && extra && extra.ok === false;
+          const connected = !extraFailed;
+          const failLabel = extra && extra.status === 401
+            ? "Auth failed"
+            : "Check webhook";
           return json({
             ok: connected,
             accountGroup: groupId,
             assignedBot: "Social Media Manager",
-            botBridge: bridge ? { ...bridge, connected: true } : { connected: true, botName: "Social Media Manager" },
+            botBridge: bridge ? { ...bridge, connected } : { connected, botName: "Social Media Manager" },
             extraWebhook: extraUrl ? { configured: true, ok: Boolean(extra?.ok), error: extra?.error || null } : { configured: false },
-            statusLabel: "Social Media Manager is connected",
+            statusLabel: connected
+              ? "Social Media Manager is connected"
+              : `${failLabel}: ${extra?.error || "Social Media Manager webhook failed"}`,
           });
         }
 
@@ -2576,13 +2650,16 @@ export default {
           requestedBy: actor.displayName || actor.actor,
           timestamp: new Date().toISOString(),
         });
+        const failLabel = result.status === 401 || result.status === 403
+          ? "Auth failed"
+          : "Check webhook";
         return json({
           ok: result.ok,
           accountGroup: groupId,
           assignedBot: assignedBotForGroup(current.socials, groupId),
           statusLabel: result.ok
             ? `Connected to ${assignedBotForGroup(current.socials, groupId)}`
-            : `Dispatch failed: ${result.error}`,
+            : `${failLabel}: ${result.error}`,
           error: result.ok ? null : result.error,
         });
       }
