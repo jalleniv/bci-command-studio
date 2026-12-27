@@ -73,5 +73,6 @@
   .studio-ops-nav-wrap{margin-bottom:10px}
   .studio-ops-chat-picker{min-width:100%}
   #studio-ops-panel[data-view="chat"]{height:auto;min-height:0}
-  .studio-ops-chat-view{height:calc(100dvh - 360px);min-height:280px}
+  .studio-ops-chat-view{height:calc(100dvh - 320px);min-height:360px}
+  .studio-ops-chat-chips{display:none}
 }
