@@ -5,3 +5,7 @@ compatibility_date = "2026-12-01"
 [assets]
 directory = "./public"
 binding = "ASSETS"
+
+# Workers Builds runs `wrangler preview` on pull-request branches.
+# The block can be empty; production still uses the top-level settings above.
+[previews]

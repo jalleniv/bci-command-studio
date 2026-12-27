@@ -566,6 +566,174 @@ async function recordOutcome(token, input) {
   return rows[0];
 }
 
+const STUDIO_PLATFORMS = ["instagram", "tiktok", "facebook", "linkedin", "x", "youtube"];
+const STUDIO_GROUPS = ["bci", "joe", "samuel", "casey"];
+const STUDIO_GROUP_LABELS = {
+  bci: "BCI Company",
+  joe: "Joe's Socials",
+  samuel: "Samuel's Socials",
+  casey: "Casey's Socials",
+};
+const STUDIO_STATE_PATH = "studio/ops-state.json";
+let studioMemoryState = null;
+
+function emptyPlatform() {
+  return { handle: "", url: "", connected: false };
+}
+
+function defaultSocials() {
+  const platforms = {};
+  for (const p of STUDIO_PLATFORMS) platforms[p] = emptyPlatform();
+  return {
+    groups: {
+      bci: { id: "bci", label: STUDIO_GROUP_LABELS.bci, bot: "Social Media Manager", botLocked: true, platforms: structuredClone(platforms) },
+      joe: { id: "joe", label: STUDIO_GROUP_LABELS.joe, bot: "Social Media Manager", botLocked: true, platforms: structuredClone(platforms) },
+      samuel: { id: "samuel", label: STUDIO_GROUP_LABELS.samuel, bot: "", botLocked: false, platforms: structuredClone(platforms) },
+      casey: { id: "casey", label: STUDIO_GROUP_LABELS.casey, bot: "", botLocked: false, platforms: structuredClone(platforms) },
+    },
+  };
+}
+
+function defaultStudioState() {
+  return {
+    socials: defaultSocials(),
+    posts: [],
+    edits: {},
+    updatedAt: null,
+    updatedBy: null,
+  };
+}
+
+function sanitizePlatform(raw) {
+  const handle = String(raw?.handle ?? "").trim().slice(0, 120);
+  const url = String(raw?.url ?? "").trim().slice(0, 300);
+  const connected = Boolean(raw?.connected) || handle.length > 0 || url.length > 0;
+  return { handle, url, connected };
+}
+
+function sanitizeSocials(raw) {
+  const base = defaultSocials();
+  const incoming = raw?.groups && typeof raw.groups === "object" ? raw.groups : {};
+  for (const id of STUDIO_GROUPS) {
+    const src = incoming[id] || {};
+    const group = base.groups[id];
+    if (!group.botLocked) {
+      const bot = String(src.bot ?? group.bot ?? "").trim().slice(0, 80);
+      group.bot = ACTIVE_BOTS.includes(bot) ? bot : bot;
+    }
+    const plats = src.platforms && typeof src.platforms === "object" ? src.platforms : {};
+    for (const p of STUDIO_PLATFORMS) {
+      group.platforms[p] = sanitizePlatform(plats[p] || group.platforms[p]);
+    }
+  }
+  return base;
+}
+
+function assignedBotForGroup(socials, groupId) {
+  const group = socials?.groups?.[groupId];
+  if (!group) return "Social Media Manager";
+  if (groupId === "bci" || groupId === "joe") return "Social Media Manager";
+  return String(group.bot || "").trim() || "Unassigned bot";
+}
+
+function mergeStudioState(raw) {
+  const base = defaultStudioState();
+  if (!raw || typeof raw !== "object") return base;
+  base.socials = sanitizeSocials(raw.socials || raw);
+  base.posts = Array.isArray(raw.posts) ? raw.posts.slice(0, 200) : [];
+  base.edits = raw.edits && typeof raw.edits === "object" ? raw.edits : {};
+  base.updatedAt = raw.updatedAt || null;
+  base.updatedBy = raw.updatedBy || null;
+  return base;
+}
+
+async function readStudioStateFromStorage(token) {
+  try {
+    const res = await fetch(`${SUPABASE_URL}/storage/v1/object/authenticated/${BUCKET}/${STUDIO_STATE_PATH}`, {
+      headers: { apikey: PUBLISHABLE_KEY, authorization: "Bearer " + token },
+    });
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    return data && typeof data === "object" ? mergeStudioState(data) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeStudioStateToStorage(token, state) {
+  try {
+    const res = await fetch(`${SUPABASE_URL}/storage/v1/object/${BUCKET}/${STUDIO_STATE_PATH}`, {
+      method: "POST",
+      headers: {
+        apikey: PUBLISHABLE_KEY,
+        authorization: "Bearer " + token,
+        "content-type": "application/json",
+        "x-upsert": "true",
+      },
+      body: JSON.stringify(state),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function readStudioStateFromTable(token) {
+  try {
+    const rows = await sbRest(token, "/command_studio_ops?id=eq.default&limit=1");
+    if (rows && rows[0]?.payload) return mergeStudioState(rows[0].payload);
+  } catch {
+    // table may not exist yet
+  }
+  return null;
+}
+
+async function writeStudioStateToTable(token, state) {
+  try {
+    await sbRest(token, "/command_studio_ops", {
+      method: "POST",
+      headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+      body: { id: "default", payload: state, updated_at: state.updatedAt, updated_by: state.updatedBy },
+    });
+    return true;
+  } catch {
+    try {
+      await sbRest(token, "/command_studio_ops?id=eq.default", {
+        method: "PATCH",
+        body: { payload: state, updated_at: state.updatedAt, updated_by: state.updatedBy },
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+async function loadStudioState(token) {
+  const fromTable = await readStudioStateFromTable(token);
+  if (fromTable) {
+    studioMemoryState = fromTable;
+    return fromTable;
+  }
+  const fromStorage = await readStudioStateFromStorage(token);
+  if (fromStorage) {
+    studioMemoryState = fromStorage;
+    return fromStorage;
+  }
+  if (studioMemoryState) return mergeStudioState(studioMemoryState);
+  return defaultStudioState();
+}
+
+async function saveStudioState(token, actor, next) {
+  const state = mergeStudioState(next);
+  state.updatedAt = new Date().toISOString();
+  state.updatedBy = actor?.actor || actor?.displayName || null;
+  studioMemoryState = state;
+  const tableOk = await writeStudioStateToTable(token, state);
+  const storageOk = await writeStudioStateToStorage(token, state);
+  return { state, persisted: Boolean(tableOk || storageOk) };
+}
+
 async function proxyToBotBridge(request, subPath) {
   const url = new URL(request.url);
   const target = `${BRIDGE_BASE}${subPath}${url.search}`;
@@ -1336,6 +1504,186 @@ export default {
 
           return json({ error: "Unknown action" }, 400);
         }
+      }
+
+      // Studio socials, video-edit chat, and post/schedule helpers (additive)
+      if (path === "/api/studio/state" && method === "GET") {
+        const state = await loadStudioState(token);
+        return json({
+          ...state,
+          bots: ACTIVE_BOTS,
+          groups: STUDIO_GROUP_LABELS,
+          platforms: STUDIO_PLATFORMS,
+          me: actor,
+        });
+      }
+
+      if (path === "/api/studio/socials" && method === "GET") {
+        const state = await loadStudioState(token);
+        return json({ socials: state.socials, bots: ACTIVE_BOTS, me: actor });
+      }
+
+      if (path === "/api/studio/socials" && method === "POST") {
+        const body = await request.json().catch(() => ({}));
+        const current = await loadStudioState(token);
+        current.socials = sanitizeSocials(body.socials || body);
+        const saved = await saveStudioState(token, actor, current);
+        return json({ socials: saved.state.socials, persisted: saved.persisted, bots: ACTIVE_BOTS });
+      }
+
+      if (path === "/api/studio/video-edits" && method === "GET") {
+        const state = await loadStudioState(token);
+        const clipId = String(url.searchParams.get("clipId") || "").trim();
+        const thread = clipId ? (state.edits[clipId] || []) : state.edits;
+        return json({ thread, edits: state.edits, me: actor });
+      }
+
+      if (path === "/api/studio/video-edits" && method === "POST") {
+        const body = await request.json().catch(() => ({}));
+        const clipId = String(body.clipId || "").trim().slice(0, 80);
+        const clipTitle = String(body.clipTitle || "Untitled video").trim().slice(0, 160);
+        const message = String(body.message || "").trim().slice(0, 2000);
+        if (!clipId) return json({ error: "Missing clip id" }, 400);
+        if (!message) return json({ error: "Type what you want changed" }, 400);
+
+        const current = await loadStudioState(token);
+        const thread = Array.isArray(current.edits[clipId]) ? current.edits[clipId] : [];
+        const founderMsg = {
+          id: `edit-${Date.now()}-${randomHex(3)}`,
+          role: "founder",
+          clipId,
+          clipTitle,
+          founder: actor.displayName || actor.actor,
+          email: actor.email,
+          message,
+          createdAt: new Date().toISOString(),
+        };
+        thread.push(founderMsg);
+
+        let job = null;
+        try {
+          job = await dispatchBotEvent(token, {
+            eventType: "clip.edit_request",
+            targetId: clipId,
+            metadata: {
+              clipId,
+              clipTitle,
+              message,
+              founder: actor.displayName || actor.actor,
+              email: actor.email,
+              requestedBy: actor.actor,
+            },
+            createdBy: actor.actor,
+            forceDispatch: true,
+          });
+        } catch {
+          job = null;
+        }
+
+        try {
+          await recordOutcome(token, {
+            botSlug: "content-creator",
+            actionType: "video-edit-request",
+            summary: `${actor.displayName || actor.actor} asked to edit ${clipTitle}`,
+            score: 7,
+            category: "correction",
+            feedback: message.slice(0, 500),
+            sourceRef: clipId,
+            actor: actor.actor,
+          });
+        } catch {
+          // logging is best-effort
+        }
+
+        const dispatched = job?.status === "dispatched";
+        const botMsg = {
+          id: `edit-ack-${Date.now()}-${randomHex(3)}`,
+          role: "bot",
+          clipId,
+          clipTitle,
+          founder: actor.displayName || actor.actor,
+          message: dispatched
+            ? `Got it. I logged this edit for “${clipTitle}” and sent it to the studio bot.`
+            : `Got it. I logged this edit for “${clipTitle}”. The bot bridge will pick it up when connected.`,
+          jobId: job?.id || null,
+          createdAt: new Date().toISOString(),
+        };
+        thread.push(botMsg);
+        current.edits[clipId] = thread.slice(-80);
+        const saved = await saveStudioState(token, actor, current);
+        return json({
+          thread: saved.state.edits[clipId],
+          job,
+          persisted: saved.persisted,
+          confirmation: botMsg.message,
+        });
+      }
+
+      if (path === "/api/studio/posts" && method === "GET") {
+        const state = await loadStudioState(token);
+        return json({ posts: state.posts, socials: state.socials, me: actor });
+      }
+
+      if (path === "/api/studio/posts" && method === "POST") {
+        const body = await request.json().catch(() => ({}));
+        const action = String(body.action || "").trim();
+        if (action !== "post_now" && action !== "schedule") {
+          return json({ error: "Choose Post Now or Schedule" }, 400);
+        }
+        const groupId = String(body.accountGroup || "").trim();
+        if (!STUDIO_GROUPS.includes(groupId)) return json({ error: "Choose an account group" }, 400);
+        const platforms = Array.isArray(body.platforms)
+          ? body.platforms.map((p) => String(p).toLowerCase()).filter((p) => STUDIO_PLATFORMS.includes(p))
+          : [];
+        if (platforms.length === 0) return json({ error: "Select at least one platform" }, 400);
+        const caption = String(body.caption || "").trim().slice(0, 2200);
+        const hashtags = String(body.hashtags || "").trim().slice(0, 500);
+        const clipId = String(body.clipId || "").trim().slice(0, 80);
+        const clipTitle = String(body.clipTitle || "Studio video").trim().slice(0, 160);
+        let scheduledFor = null;
+        if (action === "schedule") {
+          const raw = String(body.scheduledFor || "").trim();
+          const when = raw ? new Date(raw) : null;
+          if (!when || Number.isNaN(when.getTime())) return json({ error: "Pick a schedule date and time" }, 400);
+          scheduledFor = when.toISOString();
+        }
+
+        const current = await loadStudioState(token);
+        const botName = assignedBotForGroup(current.socials, groupId);
+        const post = {
+          id: `post-${Date.now()}-${randomHex(3)}`,
+          status: action === "schedule" ? "scheduled" : "queued",
+          action,
+          accountGroup: groupId,
+          accountLabel: STUDIO_GROUP_LABELS[groupId],
+          platforms,
+          caption,
+          hashtags,
+          clipId: clipId || null,
+          clipTitle,
+          botName,
+          requested_by: actor.displayName || actor.actor,
+          requestedByEmail: actor.email,
+          scheduledFor,
+          createdAt: new Date().toISOString(),
+        };
+
+        let job = null;
+        try {
+          job = await dispatchBotEvent(token, {
+            eventType: action === "schedule" ? "social.schedule" : "social.post",
+            targetId: post.id,
+            metadata: { ...post, autoPost: false },
+            createdBy: actor.actor,
+            forceDispatch: true,
+          });
+        } catch {
+          job = null;
+        }
+        post.jobId = job?.id || null;
+        current.posts = [post, ...(current.posts || [])].slice(0, 200);
+        const saved = await saveStudioState(token, actor, current);
+        return json({ post, posts: saved.state.posts, job, persisted: saved.persisted });
       }
 
       return json({ error: "Not found" }, 404);
