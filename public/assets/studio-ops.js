@@ -95,6 +95,7 @@
     notice: "",
     postWarning: "",
     testResults: {},
+    testFailed: {},
     listening: false,
     pendingAttach: null,
     uploadStatus: "",
@@ -707,9 +708,9 @@
       ? `<img class="studio-ops-video-media" src="${escapeAttr(video.url)}" alt="${escapeAttr(video.title || "Video")}">`
       : `<video class="studio-ops-video-media" src="${escapeAttr(video.url)}" playsinline preload="metadata" controlslist="nofullscreen"></video>`;
     return `<div class="studio-ops-video-card${compact ? " is-compact" : ""}" data-phone-preview="${escapeAttr(video.url)}" data-phone-download="${escapeAttr(video.downloadUrl || video.url)}" data-phone-title="${escapeAttr(video.title || "Video")}" data-phone-mime="${escapeAttr(mime)}">
-      <button type="button" class="studio-ops-video-hit" data-phone-open aria-label="Watch in Phone View">
+      <div class="studio-ops-video-hit" data-phone-open>
         ${media}
-      </button>
+      </div>
       ${video.caption ? `<p class="studio-ops-video-caption">${escapeHtml(video.caption)}</p>` : ""}
       <div class="studio-ops-video-actions">
         <button type="button" class="ghost studio-ops-watch" data-phone-open>Watch in Phone View</button>
@@ -1073,6 +1074,7 @@
       String((state.socials.groups.casey.personalBots || []).length),
       state.postWarning || "",
       JSON.stringify(state.testResults || {}),
+      JSON.stringify(state.testFailed || {}),
       state.chatClipId || "",
       String(thread.length),
       lastMsg.id || lastMsg.createdAt || "",
@@ -1130,6 +1132,68 @@
     }
   }
 
+  function botStatusBadgeHtml(groupId, connected) {
+    const fail = state.testFailed && state.testFailed[groupId];
+    if (fail) {
+      const text = /401|403|auth/i.test(String(fail)) ? "Auth failed" : "Check webhook";
+      return `<label class="studio-ops-status is-fail"><i></i>${text}</label>`;
+    }
+    if (!connected) return "";
+    return `<label class="studio-ops-status is-on"><i></i>Connected</label>`;
+  }
+
+  function closeSchedulePanel() {
+    if (!state.postScheduleOpen) return;
+    state.postScheduleOpen = false;
+    const host = document.getElementById("studio-ops-panel");
+    if (host) host.dataset.sig = "";
+    renderPanel();
+  }
+
+  function monitorPreviewOpen() {
+    if (document.querySelector(".app-root.monitor-on")) return true;
+    return [...document.querySelectorAll("button")].some((btn) => (btn.textContent || "").trim() === "Exit Monitor Preview");
+  }
+
+  function exitMonitorPreview() {
+    const btn = [...document.querySelectorAll("button")].find((el) => (el.textContent || "").trim() === "Exit Monitor Preview");
+    if (btn) btn.click();
+  }
+
+  function tidyStudioChrome() {
+    document.querySelectorAll("small, .sample-tag, .counter").forEach((el) => {
+      const text = el.textContent || "";
+      const next = text.replace(/\b1 studio clips\b/g, "1 studio clip");
+      if (next !== text) el.textContent = next;
+    });
+
+    const mosaic = document.querySelector(".library-mosaic");
+    if (mosaic) {
+      const seen = new Set();
+      mosaic.querySelectorAll(".library-grid .library-card").forEach((card) => {
+        const title = ((card.querySelector("strong") && card.querySelector("strong").textContent) || "").trim().toLowerCase();
+        const duplicate = !title || seen.has(title) || card.style.visibility === "hidden";
+        if (duplicate) {
+          card.hidden = true;
+          card.style.display = "none";
+          return;
+        }
+        seen.add(title);
+        card.hidden = false;
+        card.style.visibility = "visible";
+        card.style.display = "";
+      });
+    }
+
+    const folderEmpty = Boolean(document.querySelector(".ingest-layout"))
+      && document.querySelectorAll(".ingest-layout .clip-row").length === 0;
+    document.querySelectorAll("label.meta").forEach((label) => {
+      if (!/Move to folder/i.test(label.textContent || "")) return;
+      label.hidden = folderEmpty;
+      label.style.display = folderEmpty ? "none" : "";
+    });
+  }
+
   function personalBotControl(g, data) {
     const bots = Array.isArray(data.personalBots) ? data.personalBots : [];
     const emptyLabel = bots.length ? "Select a personal bot" : "No personal bots added yet";
@@ -1149,8 +1213,10 @@
         <button type="button" class="amber-btn" data-add-bot="${g.id}">Add bot</button>
         <button type="button" class="ghost" data-test-bot="${g.id}">Test Connection</button>
       </div>
-      <p class="meta studio-ops-personal-hint">Add your own bot here. This list stays personal to ${escapeHtml(g.label)}.${data.webhookUrl ? "" : " Add webhook URL in Socials &amp; Bots for live auto-dispatch."}</p>
-      ${data.bot ? `<div class="studio-ops-test-row"><label class="studio-ops-status is-on"><i></i>Connected</label></div>` : ""}
+      <p class="meta studio-ops-personal-hint">Add your own bot here. This list stays personal to ${escapeHtml(g.label)}.</p>
+      ${botStatusBadgeHtml(g.id, Boolean(data.bot || data.webhookUrl))
+        ? `<div class="studio-ops-test-row">${botStatusBadgeHtml(g.id, Boolean(data.bot || data.webhookUrl))}</div>`
+        : ""}
       <p class="meta" data-test-result="${g.id}">${escapeHtml((state.testResults && state.testResults[g.id]) || "")}</p>
     </div>`;
   }
@@ -1176,12 +1242,10 @@
       const botConnected = g.lockedBot
         ? true
         : Boolean(data.bot || data.webhookUrl);
-      const bridgeLabel = "Social Media Manager: Connected";
       const botControl = g.lockedBot
         ? `<div class="studio-ops-bot-row"><p class="meta">Bot connection</p><strong>${g.lockedBot}</strong></div>
            <div class="studio-ops-test-row">
-             ${botConnected ? `<label class="studio-ops-status is-on"><i></i>Connected</label>` : ""}
-             <span class="meta">${escapeHtml(bridgeLabel)}</span>
+             ${botStatusBadgeHtml(g.id, botConnected)}
              <button type="button" class="ghost" data-test-bot="${g.id}">Test Connection</button>
            </div>
            <p class="meta" data-test-result="${g.id}">${escapeHtml((state.testResults && state.testResults[g.id]) || "")}</p>`
@@ -1198,8 +1262,6 @@
       </div>
       <div class="studio-ops-grid">${groups}</div>
       <div class="panel">
-        <h3>Bot Connections</h3>
-        <p class="muted">BCI Company → Social Media Manager · Joe's Socials → Social Media Manager · Samuel and Casey pick or add their own personal bots.</p>
         <div class="studio-ops-savebar">
           <button type="button" class="amber-btn" id="studio-ops-save-socials">Save socials &amp; bots</button>
           <span class="meta" id="studio-ops-socials-note">${escapeHtml(state.notice || "Saves instantly on this device and syncs to the studio.")}</span>
@@ -1299,8 +1361,9 @@
             </label>
           </div>
           <div class="row-actions">
-            <button type="button" class="amber-btn" id="studio-ops-post-now">Post Now</button>
-            <button type="button" class="ghost" id="studio-ops-schedule">${state.postScheduleOpen ? "Confirm Schedule" : "Schedule"}</button>
+            ${state.postScheduleOpen ? "" : `<button type="button" class="amber-btn" id="studio-ops-post-now">Post Now</button>`}
+            <button type="button" class="${state.postScheduleOpen ? "amber-btn" : "ghost"}" id="studio-ops-schedule">${state.postScheduleOpen ? "Confirm Schedule" : "Schedule"}</button>
+            ${state.postScheduleOpen ? `<button type="button" class="ghost" id="studio-ops-schedule-cancel">Cancel</button>` : ""}
             <span class="meta" id="studio-ops-post-note">${escapeHtml(state.notice || "")}</span>
           </div>
           <div class="form-grid studio-ops-schedule-fields" ${state.postScheduleOpen ? "" : "hidden"}>
@@ -1414,6 +1477,8 @@
       }
       void submitPost(host, "schedule");
     });
+    const scheduleCancel = host.querySelector("#studio-ops-schedule-cancel");
+    if (scheduleCancel) scheduleCancel.addEventListener("click", () => closeSchedulePanel());
     const dateEl = host.querySelector("#studio-ops-date");
     const timeEl = host.querySelector("#studio-ops-time");
     if (dateEl) dateEl.addEventListener("change", () => { state.postDate = dateEl.value; });
@@ -1636,8 +1701,13 @@
       });
       if (data.botBridge) state.botBridge = data.botBridge;
       state.testResults[groupId] = data.statusLabel || (data.ok ? "Connected" : "Dispatch failed");
+      state.testFailed = state.testFailed || {};
+      if (data.ok) delete state.testFailed[groupId];
+      else state.testFailed[groupId] = state.testResults[groupId];
     } catch (err) {
       state.testResults[groupId] = "Dispatch failed: " + ((err && err.message) || "Could not reach the studio");
+      state.testFailed = state.testFailed || {};
+      state.testFailed[groupId] = state.testResults[groupId];
     }
     host.dataset.sig = "";
     renderPanel();
@@ -2260,6 +2330,7 @@
       injectHeaderPost();
       injectPostThisVideo();
       filterBotSection();
+      tidyStudioChrome();
       const stage = document.querySelector(".stage");
       if (!stage) return;
       if (state.view) stage.classList.add("studio-ops-open");
@@ -2286,7 +2357,16 @@
     installMarketingBotFetchFilter();
     document.addEventListener("click", onDocClick, true);
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && state.phonePreview) closePhonePreview();
+      if (e.key !== "Escape") return;
+      if (state.phonePreview) {
+        closePhonePreview();
+        return;
+      }
+      if (state.view === "post" && state.postScheduleOpen) {
+        closeSchedulePanel();
+        return;
+      }
+      if (monitorPreviewOpen()) exitMonitorPreview();
     });
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) stopLiveProgress();
