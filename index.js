@@ -431,7 +431,8 @@ function buildRoutinePrompt(conn) {
     `     Headers: X-Studio-Bot-Token: ${conn.callback_token}`,
     `   - Download the clip when payload.metadata.clipId is a real clip: GET ${base}/api/bot/clips/<targetId>/file.`,
     `   - Apply the founder instructions in payload.metadata.message, then upload the finished MP4 to POST ${base}/api/bot/clips/<targetId>/render when a render is needed.`,
-    `   - Reply in the same Video Edit Chat thread so all three founders see it:`,
+    `   - If payload.metadata.initialAckPosted is true, Command Studio already posted the first Video Edit Chat reply. Do not post another acknowledgement or "starting work" message.`,
+    `   - Reply in the same Video Edit Chat thread so all three founders see it when the render is actually done, or if a real progress update is needed:`,
     `     POST ${base}/api/bot/edits/<targetId>/reply`,
     `     Headers: X-Studio-Bot-Token: ${conn.callback_token}, Content-Type: application/json`,
     `     Body: { "message": "...", "clipTitle": "...", "status": "completed", "editedUrl": "...", "videoUrl": "...", "clipId": "<clipId>", "caption": "...", "jobId": "<jobId>", "senderName": "Command Studio", "assignedBot": "Command Studio" }`,
@@ -1269,8 +1270,10 @@ async function saveStudioState(token, actor, next) {
   state.updatedAt = new Date().toISOString();
   state.updatedBy = actor?.actor || actor?.displayName || null;
   studioMemoryState = state;
-  const table = await writeStudioStateToTable(token, state);
-  const storageOk = await writeStudioStateToStorage(token, state);
+  const [table, storageOk] = await Promise.all([
+    writeStudioStateToTable(token, state),
+    writeStudioStateToStorage(token, state),
+  ]);
   const persisted = Boolean(table.ok || storageOk);
   return {
     state,
@@ -1289,13 +1292,281 @@ function normalizeEditClip(clipId, clipTitle) {
   return { clipId: id, clipTitle: title, general: id === GENERAL_EDIT_CLIP_ID };
 }
 
+const STUDIO_CHAT_MODELS = [
+  "@cf/zai-org/glm-4.7-flash",
+  "@cf/google/gemma-4-26b-a4b-it",
+  "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+];
+const STUDIO_CHAT_AI_TIMEOUT_MS = 1200;
+const LOOKUP_CHAT_RE = /\b(pull up|show me|show|find|open|play|bring up|look up|where(?:'s| is)|load|get me|pull)\b/i;
+const LIST_LIBRARY_RE = /\b(what(?:'s| is) (?:in )?(?:the )?(?:library|finished(?: library)?)|list (?:the )?(?:clips|videos)|what videos|finished library)\b/i;
+const CAPTION_LOOKUP_RE = /\b(what(?:'s| is) the caption|show(?: me)? (?:the )?caption|caption (?:for|on)|pull up .+\bcaption)\b/i;
+const HEAVY_EDIT_RE = /\b(edit|re-?edit|cut|trim|crop|re-?cut|render|re-?render|generate|make (?:me )?(?:a |the |another )?video|new video|recut|ffmpeg|b-?roll|zoom(?: in)?|punchier|tighter|pacing|burn[- ]?in|subtitles?|re-?caption|swap (?:the )?caption|change (?:the )?(?:caption|hook|pacing|zooms?)|make the hook|cut the pause|upload(?:ed)? raw)\b/i;
+const GREETING_RE = /^(hi|hey|hello|yo|sup|good (?:morning|afternoon|evening)|thanks|thank you|thx)[\s!.?]*$/i;
+
+function isRawVideoUpload(message, extra = {}) {
+  if (extra.rawUpload || extra.uploadedRaw) return true;
+  return /^uploaded raw video:/i.test(String(message || "").trim());
+}
+
+function classifyStudioChatIntent(message, extra = {}) {
+  const text = String(message || "").trim();
+  if (isRawVideoUpload(text, extra)) return "edit";
+  if (CAPTION_LOOKUP_RE.test(text) || LIST_LIBRARY_RE.test(text)) return "lookup";
+  const clipTalk = /\b(video|clip|reel|library|footage|caption)\b/i.test(text);
+  const strongLookup = /\b(pull up|bring up|play|find|open|load)\b/i.test(text);
+  if (!HEAVY_EDIT_RE.test(text) && (strongLookup || (LOOKUP_CHAT_RE.test(text) && clipTalk))) return "lookup";
+  if (HEAVY_EDIT_RE.test(text)) return "edit";
+  return "chat";
+}
+
 function isVideoEditWork(message, clipId, extra = {}) {
-  if (extra.hasVideo || extra.videoUrl || extra.clipAttached) return true;
-  const text = String(message || "");
-  if (/\b(edit|cut|trim|crop|caption|hook|render|generate|make (a |the )?video|new video|pause|zoom|b-?roll|subtitle|thumbnail|upload)\b/i.test(text)) {
-    return true;
+  return classifyStudioChatIntent(message, extra) === "edit";
+}
+
+function normalizeLookupText(value) {
+  return String(value || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+function lookupQueryFromMessage(message) {
+  return normalizeLookupText(message)
+    .replace(/\b(pull|up|show|me|the|a|an|please|video|clip|reel|find|open|play|bring|get|load|from|library|finished|can|you|look|where|is|caption|for|on|what|s)\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function matchLibraryClip(message, clips, hint = {}) {
+  const list = Array.isArray(clips) ? clips : [];
+  const hintedId = String(hint.clipId || "").trim();
+  if (hintedId && hintedId !== GENERAL_EDIT_CLIP_ID) {
+    const hinted = list.find((clip) => String(clip?.id || "") === hintedId);
+    if (hinted && LOOKUP_CHAT_RE.test(String(message || "")) && !lookupQueryFromMessage(message)) return hinted;
   }
-  return Boolean(clipId && clipId !== GENERAL_EDIT_CLIP_ID && /\b(video|clip|cut|edit)\b/i.test(text));
+  const query = lookupQueryFromMessage(message) || normalizeLookupText(hint.clipTitle);
+  if (!query || query === "general new video") return null;
+  let best = null;
+  let bestScore = 0;
+  for (const clip of list) {
+    const title = normalizeLookupText(clip?.title);
+    if (!title) continue;
+    let score = 0;
+    if (title === query) score = 100;
+    else if (title.includes(query) || query.includes(title)) score = 82;
+    else {
+      const words = query.split(" ").filter((word) => word.length > 2);
+      if (!words.length) continue;
+      const titleWords = new Set(title.split(" "));
+      const hits = words.filter((word) => titleWords.has(word) || title.includes(word)).length;
+      score = Math.round((70 * hits) / words.length);
+    }
+    if (clip?.render_path || /ready|rendered|finished|complete/i.test(String(clip?.status || ""))) score += 4;
+    if (score > bestScore) {
+      bestScore = score;
+      best = clip;
+    }
+  }
+  return bestScore >= 50 ? best : null;
+}
+
+function socialsChatSummary(socials) {
+  const groups = socials?.groups && typeof socials.groups === "object" ? socials.groups : {};
+  return STUDIO_GROUPS.map((id) => {
+    const group = groups[id] || {};
+    const platforms = STUDIO_PLATFORMS.map((platform) => {
+      const row = group.platforms?.[platform] || {};
+      const handle = String(row.handle || "").trim();
+      const connected = Boolean(row.connected) || handle.length > 0 || String(row.url || "").trim().length > 0;
+      if (!connected) return null;
+      return handle ? `${platform} ${handle}` : platform;
+    }).filter(Boolean);
+    const label = STUDIO_GROUP_LABELS[id] || id;
+    return platforms.length ? `${label}: ${platforms.join(", ")}` : `${label}: none connected`;
+  }).join(" | ");
+}
+
+function libraryChatSummary(clips) {
+  return (Array.isArray(clips) ? clips : [])
+    .slice(0, 40)
+    .map((clip) => {
+      const title = String(clip?.title || "Untitled").trim();
+      const id = String(clip?.id || "").trim();
+      const caption = String(clip?.caption || "").trim().slice(0, 140);
+      const folder = String(clip?.folder || "").trim();
+      return `- ${title} [${id}]${folder ? " · " + folder : ""}${caption ? " · caption: " + caption : ""}`;
+    })
+    .join("\n");
+}
+
+function threadChatSummary(thread) {
+  return (Array.isArray(thread) ? thread : [])
+    .slice(-8)
+    .map((msg) => {
+      const who = msg?.role === "founder" ? (msg.founder || "Founder") : (msg.senderName || "Command Studio");
+      return `${who}: ${String(msg?.message || "").slice(0, 240)}`;
+    })
+    .join("\n");
+}
+
+function sanitizeStudioChatReply(text) {
+  let value = String(text || "").replace(/\s+/g, " ").trim();
+  value = value.replace(/\bBCI\s*\([^)]{0,80}\)/gi, "BCI");
+  value = value.replace(/\bBCI\s+(stands for|means)\b[^.!?]*/gi, "BCI");
+  value = value.replace(/\b(business credit(?:\s*(?:&|and)\s*investments?)|bci acquisitions)\b/gi, "BCI");
+  value = value.replace(/\b(\d+(?:\.\d+)?\s*x|double your(?:\s+\w+){0,3}|guaranteed(?:\s+\w+){0,2}|risk[- ]free)\b/gi, "");
+  value = value.replace(/\b\d{1,2}\s*(?:years? old|yo)\b/gi, "");
+  value = value.replace(/\b(auto[- ]?post(?:ed|ing)?|auto[- ]?schedul(?:e|ed|ing))\b/gi, "post when you click");
+  return value.replace(/\s+/g, " ").trim().slice(0, 2000);
+}
+
+function firstNameFromActor(actor) {
+  const raw = String(actor?.displayName || actor?.actor || "there").trim();
+  return raw.split(/\s+/)[0] || "there";
+}
+
+function fallbackStudioChatReply({ actor, message, intent, attached, library, videoWork }) {
+  const name = firstNameFromActor(actor);
+  if (intent === "lookup") {
+    if (LIST_LIBRARY_RE.test(String(message || "")) && !attached) {
+      const titles = (Array.isArray(library) ? library : []).map((clip) => clip.title).filter(Boolean).slice(0, 12);
+      if (!titles.length) return `I don't see finished clips in the library yet, ${name}.`;
+      return `Here's what's in Finished Library: ${titles.join("; ")}.`;
+    }
+    if (attached) {
+      const caption = String(attached.caption || "").trim();
+      if (CAPTION_LOOKUP_RE.test(String(message || "")) && caption) {
+        return `Here's ${attached.title}. Caption: ${caption}`;
+      }
+      return `Here's ${attached.title}.`;
+    }
+    return `I couldn't find that clip in Finished Library. Tell me the title and I'll pull it up.`;
+  }
+  if (videoWork || intent === "edit") {
+    return `On it, ${name}. The 11 marketing bots are working on that now — I'll drop the finished cut here when it's ready.`;
+  }
+  if (GREETING_RE.test(String(message || "").trim())) {
+    return `Hey ${name}. What do you want to pull up or work on?`;
+  }
+  return `Got it, ${name}. Ask me to pull up a finished clip, or tell me what you want changed.`;
+}
+
+function extractAiText(result) {
+  if (!result) return "";
+  if (typeof result === "string") return result;
+  if (typeof result.response === "string") return result.response;
+  const choice = Array.isArray(result.choices) ? result.choices[0] : null;
+  if (typeof choice?.message?.content === "string") return choice.message.content;
+  if (typeof choice?.text === "string") return choice.text;
+  if (typeof result.result?.response === "string") return result.result.response;
+  return "";
+}
+
+function studioChatSystemPrompt() {
+  return [
+    "You are Command Studio, the Video Edit Chat assistant for BCI.",
+    "Voice: concise, warm, operator-builder. One to three short sentences.",
+    "Never spell out what BCI stands for. Never promise 2x, guaranteed, or risk-free returns.",
+    "Never mention anyone's age. Never auto-post or auto-schedule. Founders click Post or Schedule themselves.",
+    "Never mention tokens, webhook URLs, API keys, or internal secrets.",
+    "If a matching finished clip is provided, tell the founder you pulled it up.",
+    "If this is heavy video work, acknowledge the request and say the 11 marketing bots are working on it.",
+    "Do not claim a new render is finished.",
+  ].join(" ");
+}
+
+async function runStudioChatModel(env, messages) {
+  if (!env?.AI || typeof env.AI.run !== "function") return "";
+  const deadline = Date.now() + STUDIO_CHAT_AI_TIMEOUT_MS;
+  for (const model of STUDIO_CHAT_MODELS) {
+    const remaining = deadline - Date.now();
+    if (remaining < 200) break;
+    try {
+      const result = await Promise.race([
+        env.AI.run(model, {
+          messages,
+          max_tokens: 180,
+          temperature: 0.4,
+        }),
+        new Promise((_, reject) => {
+          setTimeout(() => reject(new Error("ai-timeout")), remaining);
+        }),
+      ]);
+      const text = sanitizeStudioChatReply(extractAiText(result));
+      if (text) return text;
+    } catch (err) {
+      if (String(err?.message || err).includes("ai-timeout")) break;
+    }
+  }
+  return "";
+}
+
+async function composeStudioChatReply({ env, actor, message, intent, thread, library, socials, clipTitle, attached, videoWork }) {
+  if (intent === "lookup") {
+    return sanitizeStudioChatReply(fallbackStudioChatReply({ actor, message, intent, attached, library, videoWork }));
+  }
+  const aiText = await runStudioChatModel(env, [
+    { role: "system", content: studioChatSystemPrompt() },
+    {
+      role: "user",
+      content: [
+        `Founder: ${actor?.displayName || actor?.actor || "Founder"}`,
+        `Selected thread: ${clipTitle || GENERAL_EDIT_CLIP_TITLE}`,
+        `Intent: ${intent}${videoWork ? " (heavy video production)" : ""}`,
+        `Connected socials: ${socialsChatSummary(socials)}`,
+        `Finished Library:\n${libraryChatSummary(library) || "(none)"}`,
+        `Recent thread:\n${threadChatSummary(thread) || "(empty)"}`,
+        attached ? `Matched clip: ${attached.title} (${attached.id})` : "Matched clip: none",
+        `Founder message: ${message}`,
+      ].join("\n"),
+    },
+  ]);
+  return aiText || sanitizeStudioChatReply(fallbackStudioChatReply({ actor, message, intent, attached, library, videoWork }));
+}
+
+async function loadChatLibrary(token) {
+  try {
+    const rows = await sbRest(
+      token,
+      "/command_clips?select=id,title,caption,folder,status,mime,storage_path,render_path,auto_sorted_reason,created_at&order=created_at.desc",
+    );
+    return Array.isArray(rows) ? rows : [];
+  } catch {
+    return [];
+  }
+}
+
+async function signChatClip(token, clip) {
+  if (!clip) return null;
+  const path = clip.render_path || clip.storage_path || "";
+  let url = "";
+  if (path) {
+    try {
+      const signed = await signStorageUrls(token, [path], 3600);
+      url = signed.get(path) || "";
+    } catch {
+      url = "";
+    }
+  }
+  return {
+    id: clip.id,
+    title: clip.title || "Studio video",
+    caption: clip.caption || "",
+    folder: clip.folder || "",
+    mime: clip.mime || "",
+    videoUrl: url,
+  };
+}
+
+function scheduleBackground(ctx, work) {
+  const promise = Promise.resolve().then(work).catch(() => {});
+  if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(promise);
+  return promise;
+}
+
+function isCannedStudioAck(message) {
+  return /\b(on it|starting|working on (that|it)|got it[,.]? i('ll| will) (start|begin)|acknowledg)/i.test(String(message || ""));
 }
 
 function normalizeBotJobStatus(status) {
@@ -1311,14 +1582,22 @@ async function readStudioEdits(token, actor, url) {
   return json({ thread, edits: state.edits, me: actor });
 }
 
-async function writeStudioEdit(token, actor, request) {
+async function writeStudioEdit(token, actor, request, env, ctx) {
+  const started = Date.now();
   const body = await request.json().catch(() => ({}));
   const { clipId, clipTitle, general } = normalizeEditClip(body.clipId, body.clipTitle);
   const message = String(body.message || "").trim().slice(0, 2000);
   if (!message) return json({ error: "Type what you want changed" }, 400);
 
-  const current = await loadStudioState(token);
-  const thread = Array.isArray(current.edits[clipId]) ? current.edits[clipId] : [];
+  const rawUpload = isRawVideoUpload(message, {
+    rawUpload: Boolean(body.rawUpload || body.uploadedRaw),
+    uploadedRaw: Boolean(body.rawUpload || body.uploadedRaw),
+  });
+  const [current, library] = await Promise.all([
+    loadStudioState(token),
+    loadChatLibrary(token),
+  ]);
+  const thread = Array.isArray(current.edits[clipId]) ? current.edits[clipId].slice() : [];
   const founderMsg = {
     id: `edit-${Date.now()}-${randomHex(3)}`,
     role: "founder",
@@ -1331,11 +1610,55 @@ async function writeStudioEdit(token, actor, request) {
   };
   thread.push(founderMsg);
 
-  const videoWork = isVideoEditWork(message, clipId, { hasVideo: Boolean(body.videoUrl || body.clipAttached) });
+  const intent = classifyStudioChatIntent(message, { rawUpload });
+  const videoWork = intent === "edit";
   const assignedBots = parallelEditBots(videoWork ? "working" : "ready");
-  let job = null;
-  try {
-    job = await dispatchBotEvent(token, {
+  const matched = intent === "lookup" ? matchLibraryClip(message, library, { clipId, clipTitle }) : null;
+  const attached = matched ? await signChatClip(token, matched) : null;
+  const replyText = await composeStudioChatReply({
+    env,
+    actor,
+    message,
+    intent,
+    thread,
+    library,
+    socials: current.socials,
+    clipTitle,
+    attached,
+    videoWork,
+  });
+
+  const botMsg = {
+    id: `edit-bot-${Date.now()}-${randomHex(3)}`,
+    role: "bot",
+    clipId,
+    clipTitle: attached?.title || clipTitle,
+    senderName: "Command Studio",
+    assignedBot: "Command Studio",
+    message: replyText,
+    createdAt: new Date().toISOString(),
+    fastPathAck: true,
+    initialAck: videoWork,
+    intent,
+  };
+  if (videoWork) {
+    botMsg.status = "working";
+    botMsg.assignedBots = assignedBots;
+    botMsg.parallelMode = PARALLEL_EDIT_MODE;
+  }
+  if (attached?.videoUrl) {
+    botMsg.videoUrl = attached.videoUrl;
+    botMsg.editedUrl = attached.videoUrl;
+  }
+  if (attached?.id) botMsg.videoClipId = attached.id;
+  if (attached?.caption) botMsg.caption = attached.caption;
+  thread.push(botMsg);
+
+  current.edits[clipId] = thread.slice(-80);
+  const saved = await saveStudioState(token, actor, current);
+
+  if (videoWork) {
+    scheduleBackground(ctx, () => dispatchBotEvent(token, {
       eventType: "clip.edit_request",
       targetId: clipId,
       metadata: {
@@ -1343,7 +1666,9 @@ async function writeStudioEdit(token, actor, request) {
         clipTitle,
         message,
         general,
-        videoWork,
+        videoWork: true,
+        initialAckPosted: true,
+        fastPath: false,
         assignedBot: "Command Studio",
         parallelMode: PARALLEL_EDIT_MODE,
         assignedBots,
@@ -1355,13 +1680,8 @@ async function writeStudioEdit(token, actor, request) {
       assignedBots,
       createdBy: actor.actor,
       forceDispatch: true,
-    });
-  } catch {
-    job = null;
-  }
-
-  try {
-    await recordOutcome(token, {
+    }));
+    scheduleBackground(ctx, () => recordOutcome(token, {
       botSlug: "command-studio",
       actionType: "video-edit-request",
       summary: `${actor.displayName || actor.actor} asked all 11 marketing bots to edit ${clipTitle}`,
@@ -1370,22 +1690,22 @@ async function writeStudioEdit(token, actor, request) {
       feedback: message.slice(0, 500),
       sourceRef: clipId,
       actor: actor.actor,
-    });
-  } catch {
-    // logging is best-effort
+    }));
   }
 
-  current.edits[clipId] = thread.slice(-80);
-  const saved = await saveStudioState(token, actor, current);
   return json({
     thread: saved.state.edits[clipId],
     edits: saved.state.edits,
-    job,
+    reply: botMsg,
     persisted: saved.persisted,
-    awaitingReply: true,
+    awaitingReply: false,
     videoWork,
+    intent,
+    initialAckPosted: true,
+    dispatchedAsync: videoWork,
     parallelMode: PARALLEL_EDIT_MODE,
     assignedBots,
+    latencyMs: Date.now() - started,
   });
 }
 
@@ -1634,6 +1954,20 @@ async function handleBotEdits(request, env, url, path, method) {
     const senderName = String(body.senderName || body.assignedBot || "Command Studio").trim().slice(0, 80) || "Command Studio";
     const current = await loadStudioStateForBot(bot.token, bot.payload, env);
     const thread = Array.isArray(current.edits[clipId]) ? current.edits[clipId].slice() : [];
+    const lastBot = [...thread].reverse().find((msg) => msg && msg.role === "bot");
+    const duplicateAck = Boolean(lastBot?.initialAck || lastBot?.fastPathAck)
+      && !videoUrl
+      && (body.initialAckPosted || String(body.status || "").toLowerCase() === "running" || isCannedStudioAck(message));
+    if (duplicateAck) {
+      return json({
+        ok: true,
+        duplicateAckSkipped: true,
+        thread,
+        edits: current.edits,
+        message: lastBot,
+        persisted: true,
+      });
+    }
     const lastTitle = [...thread].reverse().find((msg) => msg && msg.clipTitle)?.clipTitle;
     const clipTitle = String(
       body.clipTitle || lastTitle || (clipId === GENERAL_EDIT_CLIP_ID ? GENERAL_EDIT_CLIP_TITLE : "Untitled video"),
@@ -1921,7 +2255,7 @@ function withAssetCacheHeaders(request, response) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
     const method = request.method.toUpperCase();
@@ -2608,7 +2942,7 @@ export default {
       }
 
       if ((path === "/api/studio/edits" || path === "/api/studio/video-edits") && method === "POST") {
-        return writeStudioEdit(token, actor, request);
+        return writeStudioEdit(token, actor, request, env, ctx);
       }
 
       if (path === "/api/studio/bot-test" && method === "POST") {
@@ -2816,5 +3150,14 @@ export default {
       return json({ error: msg.slice(0, 240) }, 500);
     }
   },
+};
+
+export {
+  classifyStudioChatIntent,
+  matchLibraryClip,
+  fallbackStudioChatReply,
+  sanitizeStudioChatReply,
+  isVideoEditWork,
+  writeStudioEdit,
 };
 

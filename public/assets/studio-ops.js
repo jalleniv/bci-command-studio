@@ -448,7 +448,13 @@
     return ["failed", "error", "dispatch_failed"].includes(String(status || "").toLowerCase());
   }
   function isVideoWorkPrompt(message) {
-    return /\b(edit|cut|trim|crop|caption|hook|render|generate|make (a |the )?video|new video|pause|zoom|b-?roll|subtitle|thumbnail|upload)\b/i.test(String(message || ""));
+    const text = String(message || "");
+    if (/^uploaded raw video:/i.test(text.trim())) return true;
+    if (/\b(pull up|show me|show|find|open|play|bring up|look up|where(?:'s| is)|load|get me)\b/i.test(text)
+      && !/\b(edit|re-?edit|cut|trim|crop|render|generate|make (?:a |the )?video|new video)\b/i.test(text)) {
+      return false;
+    }
+    return /\b(edit|re-?edit|cut|trim|crop|re-?cut|render|re-?render|generate|make (?:me )?(?:a |the |another )?video|new video|recut|ffmpeg|b-?roll|zoom(?: in)?|punchier|tighter|pacing|burn[- ]?in|subtitles?|re-?caption|swap (?:the )?caption|change (?:the )?(?:caption|hook|pacing|zooms?)|make the hook|cut the pause|upload(?:ed)? raw)\b/i.test(text);
   }
   function isAwaitingReply() {
     return Boolean(state.awaitingReplyAt) && (Date.now() - state.awaitingReplyAt) < 120000;
@@ -2184,7 +2190,7 @@
     state.chatDraft = "";
     state.uploadStatus = "";
     state.awaitingReplyAt = Date.now();
-    state.videoWorkActive = Boolean(pendingName || attachedUrl || isVideoWorkPrompt(message));
+    state.videoWorkActive = Boolean(pendingName || isVideoWorkPrompt(message));
     state.liveProgressStartedAt = state.videoWorkActive ? Date.now() : 0;
     state.refocusChat = true;
     startLiveProgress();
@@ -2205,7 +2211,8 @@
           clipTitle,
           message,
           videoUrl: attachedUrl || undefined,
-          clipAttached: Boolean(pendingName || attachedUrl),
+          clipAttached: Boolean(pendingName),
+          rawUpload: Boolean(pendingName),
         }),
       });
       if (Array.isArray(data.thread)) {
@@ -2214,8 +2221,24 @@
       } else if (data.edits) {
         state.edits = data.edits;
         saveJson(LS_EDITS, state.edits);
+      } else if (data.reply) {
+        const next = (state.edits[clipId] || thread).slice();
+        next.push(data.reply);
+        state.edits[clipId] = next;
+        saveJson(LS_EDITS, state.edits);
       }
-      if (data.videoWork) state.videoWorkActive = true;
+      const latest = state.edits[clipId] || [];
+      if (data.reply || threadHasBotReplySince(latest, state.awaitingReplyAt || Date.now())) {
+        state.awaitingReplyAt = 0;
+      }
+      if (data.videoWork) {
+        state.videoWorkActive = true;
+        if (!state.liveProgressStartedAt) state.liveProgressStartedAt = Date.now();
+        startLiveProgress();
+      } else {
+        state.videoWorkActive = false;
+        state.liveProgressStartedAt = 0;
+      }
     } catch {
       state.awaitingReplyAt = 0;
       thread.push({

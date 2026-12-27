@@ -1,0 +1,9 @@
+{
+  "name": "bci-command-studio",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/chat-fast-path.test.mjs",
+    "check": "node --check index.js && node --check public/assets/studio-ops.js"
+  }
+}
