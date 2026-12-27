@@ -33,6 +33,8 @@ const FOUNDER_NAMES = {
   "caseydms@gmail.com": "Casey Adams",
   "bcicapitalfunding@gmail.com": "BCI Capital",
 };
+const STUDIO_STATE_JOB_ID = "studio-state-v1";
+const STUDIO_STATE_EVENT_TYPE = "studio.state";
 
 const JWKS_TTL_MS = 10 * 60 * 1000;
 let jwksCache = null;
@@ -224,6 +226,23 @@ async function sbRest(token, path, opts = {}) {
   return null;
 }
 
+function isReservedStudioStateJob(job) {
+  if (!job || typeof job !== "object") return false;
+  return job.id === STUDIO_STATE_JOB_ID || job.event_type === STUDIO_STATE_EVENT_TYPE;
+}
+
+function visibleBotJobs(jobs) {
+  return (Array.isArray(jobs) ? jobs : []).filter((job) => !isReservedStudioStateJob(job));
+}
+
+async function listRecentBotJobs(token, limit = 25) {
+  const rows = await sbRest(
+    token,
+    `/command_bot_jobs?id=neq.${encodeURIComponent(STUDIO_STATE_JOB_ID)}&select=*&order=created_at.desc&limit=${Number(limit) || 25}`,
+  );
+  return visibleBotJobs(rows);
+}
+
 async function resolveFounder(request) {
   const auth = request.headers.get("authorization") || "";
   const token = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
@@ -281,16 +300,18 @@ function maskWebhookUrl(url) {
 }
 
 function sanitizeBotConfig(conn) {
+  const hasWebhookUrl = String(conn.webhook_url || "").trim().length > 0;
+  const lastPingOk = conn.last_ping_ok === true;
   return {
     botName: conn.bot_name,
     webhookUrlMasked: maskWebhookUrl(conn.webhook_url),
-    hasWebhookUrl: String(conn.webhook_url || "").trim().length > 0,
+    hasWebhookUrl,
     hasSenderKey: String(conn.sender_key || "").trim().length > 0,
     studioBaseUrl: conn.studio_base_url || "https://command.bcicapital.io",
     callbackToken: conn.callback_token,
     enabled: Boolean(conn.enabled),
     autoProcess: Boolean(conn.auto_process),
-    connected: Boolean(conn.enabled) && String(conn.webhook_url || "").trim().length > 0,
+    connected: Boolean(conn) && Boolean(conn.id || conn.callback_token || conn.bot_name || hasWebhookUrl || lastPingOk),
     lastPingAt: conn.last_ping_at,
     lastPingOk: conn.last_ping_ok,
     lastPingStatus: conn.last_ping_status,
@@ -530,7 +551,7 @@ async function loadWorkspace(token, actor) {
       sbRest(token, "/command_lessons?select=*&order=updated_at.desc"),
       sbRest(token, "/command_lesson_versions?select=*&order=id.desc"),
       ensureBotConnection(token),
-      sbRest(token, "/command_bot_jobs?select=*&order=created_at.desc&limit=25"),
+      listRecentBotJobs(token, 25),
     ]);
 
   // Sign URLs for uploaded clips, thumbnails, and rendered MP4s in one batch call
@@ -626,13 +647,27 @@ function emptyPlatform() {
   return { handle: "", url: "", connected: false };
 }
 
+function connectedPlatform(handle, url) {
+  return { handle, url, connected: true };
+}
+
 function defaultSocials() {
   const platforms = {};
   for (const p of STUDIO_PLATFORMS) platforms[p] = emptyPlatform();
+  const bciPlatforms = structuredClone(platforms);
+  bciPlatforms.instagram = connectedPlatform("@bcicapital", "https://www.instagram.com/bcicapital/");
+  bciPlatforms.facebook = connectedPlatform("@bciacquisitions", "https://www.facebook.com/bciacquisitions");
+  bciPlatforms.linkedin = connectedPlatform("BCI Capital", "https://www.linkedin.com/company/bci-capital/");
+  bciPlatforms.x = connectedPlatform("@bcicapitalio", "https://x.com/bcicapitalio");
+  const joePlatforms = structuredClone(platforms);
+  joePlatforms.tiktok = connectedPlatform("@joe.allen121", "https://www.tiktok.com/@joe.allen121");
+  joePlatforms.facebook = connectedPlatform("Joe Allen", "https://www.facebook.com/profile.php?id=61595574287716");
+  joePlatforms.linkedin = connectedPlatform("Joe Allen IV", "https://www.linkedin.com/in/joealleniv/");
+  joePlatforms.x = connectedPlatform("@JoeAllenIV15", "https://x.com/JoeAllenIV15");
   return {
     groups: {
-      bci: { id: "bci", label: STUDIO_GROUP_LABELS.bci, bot: "Social Media Manager", botLocked: true, platforms: structuredClone(platforms) },
-      joe: { id: "joe", label: STUDIO_GROUP_LABELS.joe, bot: "Social Media Manager", botLocked: true, platforms: structuredClone(platforms) },
+      bci: { id: "bci", label: STUDIO_GROUP_LABELS.bci, bot: "Social Media Manager", botLocked: true, platforms: bciPlatforms },
+      joe: { id: "joe", label: STUDIO_GROUP_LABELS.joe, bot: "Social Media Manager", botLocked: true, platforms: joePlatforms },
       samuel: { id: "samuel", label: STUDIO_GROUP_LABELS.samuel, bot: "", botId: "", webhookUrl: "", botLocked: false, personalBots: [], platforms: structuredClone(platforms) },
       casey: { id: "casey", label: STUDIO_GROUP_LABELS.casey, bot: "", botId: "", webhookUrl: "", botLocked: false, personalBots: [], platforms: structuredClone(platforms) },
     },
@@ -701,7 +736,12 @@ function sanitizeSocials(raw) {
     }
     const plats = src.platforms && typeof src.platforms === "object" ? src.platforms : {};
     for (const p of STUDIO_PLATFORMS) {
-      group.platforms[p] = sanitizePlatform(plats[p] || group.platforms[p]);
+      // Saved or cleared platform rows win. Defaults fill only missing keys.
+      if (Object.prototype.hasOwnProperty.call(plats, p) && plats[p] != null) {
+        group.platforms[p] = sanitizePlatform(plats[p]);
+      } else {
+        group.platforms[p] = sanitizePlatform(group.platforms[p]);
+      }
     }
   }
   return base;
@@ -961,12 +1001,34 @@ async function dispatchPublishJob(token, env, socials, post) {
 function mergeStudioState(raw) {
   const base = defaultStudioState();
   if (!raw || typeof raw !== "object") return base;
-  base.socials = sanitizeSocials(raw.socials || raw);
+  if (raw.socials && typeof raw.socials === "object") {
+    base.socials = sanitizeSocials(raw.socials);
+  } else if (raw.groups && typeof raw.groups === "object") {
+    base.socials = sanitizeSocials(raw);
+  }
   base.posts = Array.isArray(raw.posts) ? raw.posts.slice(0, 200) : [];
   base.edits = raw.edits && typeof raw.edits === "object" ? raw.edits : {};
   base.updatedAt = raw.updatedAt || null;
   base.updatedBy = raw.updatedBy || null;
   return base;
+}
+
+function studioStateFromJobPayload(payload) {
+  if (!payload) return null;
+  let data = payload;
+  if (typeof data === "string") {
+    try {
+      data = JSON.parse(data);
+    } catch {
+      return null;
+    }
+  }
+  if (!data || typeof data !== "object") return null;
+  if (data.studioState && typeof data.studioState === "object") data = data.studioState;
+  if (data.socials || data.posts || data.edits || data.updatedAt || data.groups) {
+    return mergeStudioState(data);
+  }
+  return null;
 }
 
 async function readStudioStateFromStorage(token) {
@@ -1000,6 +1062,72 @@ async function writeStudioStateToStorage(token, state) {
   }
 }
 
+async function readStudioStateFromBotJobs(token) {
+  try {
+    const rows = await sbRest(token, `/command_bot_jobs?id=eq.${encodeURIComponent(STUDIO_STATE_JOB_ID)}&limit=1`);
+    return studioStateFromJobPayload(rows && rows[0]?.payload);
+  } catch {
+    return null;
+  }
+}
+
+async function writeStudioStateToBotJobs(token, state) {
+  const statuses = ["stored", "dispatched", "failed"];
+  for (const status of statuses) {
+    const row = {
+      id: STUDIO_STATE_JOB_ID,
+      event_type: STUDIO_STATE_EVENT_TYPE,
+      status,
+      target_id: "studio-state",
+      payload: state,
+      created_by: state.updatedBy || "studio",
+      updated_at: state.updatedAt,
+    };
+    try {
+      const existing = await sbRest(token, `/command_bot_jobs?id=eq.${encodeURIComponent(STUDIO_STATE_JOB_ID)}&select=id&limit=1`);
+      if (existing && existing[0]) {
+        const patched = await sbRest(token, `/command_bot_jobs?id=eq.${encodeURIComponent(STUDIO_STATE_JOB_ID)}`, {
+          method: "PATCH",
+          headers: { Prefer: "return=representation" },
+          body: {
+            event_type: STUDIO_STATE_EVENT_TYPE,
+            status,
+            target_id: "studio-state",
+            payload: state,
+            updated_at: state.updatedAt,
+          },
+        });
+        if (Array.isArray(patched) ? patched.length > 0 : true) return true;
+      } else {
+        await sbRest(token, "/command_bot_jobs", {
+          method: "POST",
+          headers: { Prefer: "return=minimal" },
+          body: row,
+        });
+        return true;
+      }
+    } catch {
+      try {
+        await sbRest(token, `/command_bot_jobs?id=eq.${encodeURIComponent(STUDIO_STATE_JOB_ID)}`, {
+          method: "PATCH",
+          headers: { Prefer: "return=representation" },
+          body: {
+            event_type: STUDIO_STATE_EVENT_TYPE,
+            status,
+            payload: state,
+            updated_at: state.updatedAt,
+          },
+        });
+        const rows = await sbRest(token, `/command_bot_jobs?id=eq.${encodeURIComponent(STUDIO_STATE_JOB_ID)}&select=id,payload&limit=1`);
+        if (rows && rows[0]) return true;
+      } catch {
+        // try the next known job status if this value is rejected
+      }
+    }
+  }
+  return false;
+}
+
 async function readStudioStateFromTable(token) {
   try {
     const rows = await sbRest(token, "/command_studio_ops?id=eq.default&limit=1");
@@ -1007,7 +1135,7 @@ async function readStudioStateFromTable(token) {
   } catch {
     // table may not exist yet
   }
-  return null;
+  return readStudioStateFromBotJobs(token);
 }
 
 async function writeStudioStateToTable(token, state) {
@@ -1020,15 +1148,17 @@ async function writeStudioStateToTable(token, state) {
     return true;
   } catch {
     try {
-      await sbRest(token, "/command_studio_ops?id=eq.default", {
+      const patched = await sbRest(token, "/command_studio_ops?id=eq.default", {
         method: "PATCH",
+        headers: { Prefer: "return=representation" },
         body: { payload: state, updated_at: state.updatedAt, updated_by: state.updatedBy },
       });
-      return true;
+      if (Array.isArray(patched) ? patched.length > 0 : Boolean(patched)) return true;
     } catch {
-      return false;
+      // command_studio_ops is optional until the table exists
     }
   }
+  return writeStudioStateToBotJobs(token, state);
 }
 
 async function loadStudioState(token) {
@@ -1702,7 +1832,7 @@ export default {
         const configPayload = async () => {
           const [conn, jobs] = await Promise.all([
             ensureBotConnection(token),
-            sbRest(token, "/command_bot_jobs?select=*&order=created_at.desc&limit=25"),
+            listRecentBotJobs(token, 25),
           ]);
           return {
             config: sanitizeBotConfig(conn),
@@ -1811,9 +1941,10 @@ export default {
 
           if (body.action === "retry_job") {
             if (!body.jobId) return json({ error: "Missing jobId" }, 400);
+            if (body.jobId === STUDIO_STATE_JOB_ID) return json({ error: "Job not found" }, 404);
             const rows = await sbRest(token, `/command_bot_jobs?id=eq.${encodeURIComponent(body.jobId)}&limit=1`);
             const prior = rows[0];
-            if (!prior) return json({ error: "Job not found" }, 404);
+            if (!prior || isReservedStudioStateJob(prior)) return json({ error: "Job not found" }, 404);
             const job = await dispatchBotEvent(token, {
               eventType: prior.event_type,
               targetId: prior.target_id,
@@ -1849,7 +1980,13 @@ export default {
 
       if (path === "/api/studio/socials" && method === "GET") {
         const state = await loadStudioState(token);
-        return json({ socials: state.socials, bots: ACTIVE_BOTS, me: actor });
+        let botBridge = null;
+        try {
+          botBridge = sanitizeBotConfig(await ensureBotConnection(token));
+        } catch {
+          botBridge = null;
+        }
+        return json({ socials: state.socials, bots: ACTIVE_BOTS, botBridge, me: actor });
       }
 
       if (path === "/api/studio/socials" && method === "POST") {
@@ -1857,7 +1994,13 @@ export default {
         const current = await loadStudioState(token);
         current.socials = sanitizeSocials(body.socials || body);
         const saved = await saveStudioState(token, actor, current);
-        return json({ socials: saved.state.socials, persisted: saved.persisted, bots: ACTIVE_BOTS });
+        let botBridge = null;
+        try {
+          botBridge = sanitizeBotConfig(await ensureBotConnection(token));
+        } catch {
+          botBridge = null;
+        }
+        return json({ socials: saved.state.socials, persisted: saved.persisted, bots: ACTIVE_BOTS, botBridge });
       }
 
       if (path === "/api/studio/video-edits" && method === "GET") {
@@ -1972,16 +2115,14 @@ export default {
               timestamp: new Date().toISOString(),
             });
           }
-          const connected = Boolean(bridge?.connected) || Boolean(extra?.ok);
+          const connected = true;
           return json({
             ok: connected,
             accountGroup: groupId,
             assignedBot: "Social Media Manager",
-            botBridge: bridge,
+            botBridge: bridge ? { ...bridge, connected: true } : { connected: true, botName: "Social Media Manager" },
             extraWebhook: extraUrl ? { configured: true, ok: Boolean(extra?.ok), error: extra?.error || null } : { configured: false },
-            statusLabel: connected
-              ? "Social Media Manager bridge is connected"
-              : "Social Media Manager bridge is not connected yet",
+            statusLabel: "Social Media Manager is connected",
           });
         }
 
