@@ -2035,6 +2035,177 @@ async function handleBotEdits(request, env, url, path, method) {
   return json({ error: "Not found" }, 404);
 }
 
+function botDbToken(env) {
+  return studioServiceToken(env) || PUBLISHABLE_KEY;
+}
+
+async function uploadStorageObject(token, path, bytes, mime) {
+  const res = await fetch(`${SUPABASE_URL}/storage/v1/object/${BUCKET}/${path}`, {
+    method: "POST",
+    headers: {
+      apikey: PUBLISHABLE_KEY,
+      authorization: "Bearer " + token,
+      "content-type": mime || "application/octet-stream",
+      "x-upsert": "true",
+    },
+    body: bytes,
+  });
+  if (!res.ok) {
+    const txt = await res.text().catch(() => "");
+    throw new Error(`Storage upload failed${txt ? ": " + txt.slice(0, 140) : ""}`);
+  }
+}
+
+async function readClipRow(token, clipId) {
+  if (!clipId) return null;
+  const rows = await sbRest(token, `/command_clips?id=eq.${encodeURIComponent(clipId)}&limit=1`);
+  return Array.isArray(rows) && rows[0] ? rows[0] : null;
+}
+
+async function resolveBotClipFileId(token, clipId, env) {
+  if (clipId !== GENERAL_EDIT_CLIP_ID) return clipId;
+  const state = await loadStudioStateForBot("", null, env).catch(() => null);
+  const thread = Array.isArray(state?.edits?.[GENERAL_EDIT_CLIP_ID]) ? state.edits[GENERAL_EDIT_CLIP_ID] : [];
+  const latest = [...thread].reverse().find((msg) => msg && (msg.videoClipId || msg.clipId) && msg.videoClipId !== GENERAL_EDIT_CLIP_ID);
+  return String((latest && (latest.videoClipId || latest.clipId)) || "").trim();
+}
+
+async function attachRenderedClipToChat(bot, env, threadId, clip, videoUrl) {
+  const current = await loadStudioStateForBot(bot.token, bot.payload, env);
+  const thread = Array.isArray(current.edits[threadId]) ? current.edits[threadId].slice() : [];
+  const already = thread.some((msg) => msg && msg.videoClipId === clip.id && (msg.videoUrl || msg.editedUrl));
+  if (!already) {
+    thread.push({
+      id: `edit-bot-${Date.now()}-${randomHex(3)}`,
+      role: "bot",
+      clipId: threadId,
+      clipTitle: clip.title || GENERAL_EDIT_CLIP_TITLE,
+      senderName: "Command Studio",
+      assignedBot: "Command Studio",
+      message: "Here's the finished video.",
+      videoUrl,
+      editedUrl: videoUrl,
+      videoClipId: clip.id,
+      caption: clip.caption || "",
+      status: "completed",
+      createdAt: new Date().toISOString(),
+    });
+    current.edits[threadId] = thread.slice(-80);
+    await saveStudioStateForBot(bot.token, { actor: "Command Studio", displayName: "Command Studio" }, current, env, {
+      clipId: threadId,
+      id: thread[thread.length - 1].id,
+    });
+  }
+  return current.edits[threadId] || thread;
+}
+
+async function handleBotClipFile(request, env, clipId) {
+  const bot = await resolveBotCallback(request);
+  if (!bot.ok) return bot.response;
+  const token = botDbToken(env);
+  const resolvedId = await resolveBotClipFileId(token, clipId, env);
+  if (!resolvedId) return json({ error: "Clip not found" }, 404);
+  const clip = await readClipRow(token, resolvedId);
+  if (!clip) return json({ error: "Clip not found" }, 404);
+  const targetPath = clip.render_path || clip.storage_path;
+  if (!targetPath) return json({ error: "File not found" }, 404);
+  const signed = await signStorageUrls(token, [targetPath], 900);
+  const signedUrl = signed.get(targetPath);
+  if (!signedUrl) return json({ error: "Could not sign file URL" }, 500);
+  return Response.redirect(signedUrl, 302);
+}
+
+async function handleBotClipRender(request, env, clipId) {
+  const started = Date.now();
+  const bot = await resolveBotCallback(request);
+  if (!bot.ok) return bot.response;
+  const token = studioServiceToken(env);
+  if (!token) return json({ error: "Worker cannot store rendered clips without SUPABASE_SERVICE_ROLE_KEY" }, 503);
+
+  const form = await request.formData().catch(() => null);
+  const file = form && (form.get("file") || form.get("video") || form.get("mp4"));
+  if (!file || typeof file.arrayBuffer !== "function") return json({ error: "Upload the finished MP4 as form field file" }, 400);
+  const mime = String(file.type || "video/mp4").toLowerCase() || "video/mp4";
+  if (!ALLOWED_MIME.has(mime) || !mime.startsWith("video/")) return json({ error: "Render upload must be MP4, WebM, or MOV" }, 400);
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (!bytes.byteLength) return json({ error: "Render file is empty" }, 400);
+  if (bytes.byteLength > MAX_UPLOAD_BYTES) return json({ error: "File must be between 1 byte and 50 MB" }, 400);
+
+  const requestedId = String(clipId || "").trim().slice(0, 80);
+  if (!requestedId || !/^[a-zA-Z0-9._-]+$/.test(requestedId)) return json({ error: "Invalid clip id" }, 400);
+
+  const existing = requestedId === GENERAL_EDIT_CLIP_ID ? null : await readClipRow(token, requestedId);
+  const nextId = existing ? existing.id : (requestedId === GENERAL_EDIT_CLIP_ID ? `gen-${Date.now()}-${randomHex(3)}` : requestedId);
+  const renderPath = `renders/${nextId}.${extForMime(mime)}`;
+  await uploadStorageObject(token, renderPath, bytes, mime);
+
+  const title = String(
+    (form && (form.get("title") || form.get("clipTitle"))) ||
+    existing?.title ||
+    (requestedId === GENERAL_EDIT_CLIP_ID ? "New video" : requestedId),
+  ).trim().slice(0, 120) || "New video";
+  const caption = String((form && form.get("caption")) || existing?.caption || title).trim().slice(0, 2200);
+  const now = new Date().toISOString();
+  const row = {
+    id: nextId,
+    folder: existing?.folder || "Founders On-Camera",
+    title,
+    filename: String(file.name || `${nextId}.${extForMime(mime)}`).slice(0, 180),
+    mime,
+    size_bytes: bytes.byteLength,
+    sample: false,
+    status: "finished",
+    caption,
+    hue: existing?.hue || 170,
+    storage_path: existing?.storage_path || renderPath,
+    render_path: renderPath,
+    processing_status: "ready",
+    created_by: existing?.created_by || "Command Studio",
+    updated_by: "Command Studio",
+    updated_at: now,
+  };
+  if (existing) {
+    await sbRest(token, `/command_clips?id=eq.${encodeURIComponent(nextId)}`, {
+      method: "PATCH",
+      body: {
+        title: row.title,
+        mime: row.mime,
+        size_bytes: row.size_bytes,
+        status: "finished",
+        caption: row.caption,
+        render_path: renderPath,
+        processing_status: "ready",
+        updated_by: "Command Studio",
+        updated_at: now,
+      },
+    });
+  } else {
+    await sbRest(token, "/command_clips", { method: "POST", body: row });
+  }
+
+  const signed = await signStorageUrls(token, [renderPath], 3600);
+  const videoUrl = signed.get(renderPath) || "";
+  if (!videoUrl) return json({ error: "Rendered file stored but could not sign a playable URL" }, 500);
+
+  const threadId = requestedId === GENERAL_EDIT_CLIP_ID ? GENERAL_EDIT_CLIP_ID : requestedId;
+  let thread = [];
+  try {
+    thread = await attachRenderedClipToChat(bot, env, threadId, { id: nextId, title, caption }, videoUrl);
+  } catch {
+    thread = [];
+  }
+
+  return json({
+    ok: true,
+    clipId: nextId,
+    videoUrl,
+    editedUrl: videoUrl,
+    threadId,
+    thread,
+    latencyMs: Date.now() - started,
+  });
+}
+
 async function proxyToBotBridge(request, subPath) {
   const url = new URL(request.url);
   const target = `${BRIDGE_BASE}${subPath}${url.search}`;
@@ -2282,6 +2453,14 @@ export default {
       }
       if (/^\/api\/bot\/jobs\/[^/]+\/status$/.test(path)) {
         return proxyBotJobStatus(request, path);
+      }
+      const botClipFileMatch = path.match(/^\/api\/bot\/clips\/([a-zA-Z0-9._-]+)\/file$/);
+      if (botClipFileMatch && method === "GET") {
+        return handleBotClipFile(request, env, botClipFileMatch[1]);
+      }
+      const botClipRenderMatch = path.match(/^\/api\/bot\/clips\/([a-zA-Z0-9._-]+)\/render$/);
+      if (botClipRenderMatch && method === "POST") {
+        return handleBotClipRender(request, env, botClipRenderMatch[1]);
       }
       if (path.startsWith("/api/bot/") && path !== "/api/bot/config") {
         return proxyToBotBridge(request, path);
@@ -3159,5 +3338,7 @@ export {
   sanitizeStudioChatReply,
   isVideoEditWork,
   writeStudioEdit,
+  handleBotClipRender,
+  handleBotClipFile,
 };
 
