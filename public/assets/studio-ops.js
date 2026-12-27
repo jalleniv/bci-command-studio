@@ -1577,9 +1577,11 @@
     });
     state.edits[clipId] = thread;
     saveJson(LS_EDITS, state.edits);
-    if (input) input.value = "";
     state.chatDraft = "";
     state.uploadStatus = "";
+    const liveInput = document.querySelector("#studio-ops-chat-input");
+    if (liveInput) liveInput.value = "";
+    if (input && input !== liveInput) input.value = "";
     const panel = document.getElementById("studio-ops-panel");
     if (panel) panel.dataset.sig = "";
     renderPanel();

@@ -55,8 +55,8 @@
 .studio-ops-chat-head h2{margin:0 0 4px}
 .studio-ops-chat-sub{margin:0;color:var(--muted);font-size:13px;line-height:1.4;max-width:52ch}
 .studio-ops-chat-picker{display:grid;gap:4px;min-width:min(280px,100%)}
-.studio-ops-thread{display:flex;flex-direction:column;gap:8px;overflow:auto;max-height:none;min-height:0;padding:8px 2px;margin:8px 0}
-.studio-ops-bubble{max-width:86%;padding:8px 11px;border-radius:14px;font-size:13px;line-height:1.4}
+.studio-ops-thread{display:flex;flex-direction:column;gap:8px;overflow:auto;overflow-x:hidden;max-height:none;min-height:0;padding:8px 2px;margin:8px 0}
+.studio-ops-bubble{max-width:86%;padding:8px 11px;border-radius:14px;font-size:13px;line-height:1.4;overflow-wrap:anywhere;word-break:break-word}
 .studio-ops-bubble.founder{align-self:flex-end;background:linear-gradient(180deg,#ffd27a,#e39a22);color:#2a1604}
 .studio-ops-bubble.bot{align-self:flex-start;background:#06242ed6;border:1px solid rgba(94,234,212,.28);color:var(--text)}
 .studio-ops-bubble .meta{display:block;margin-top:4px;font-size:10px;opacity:.75}
@@ -97,4 +97,5 @@
   .studio-ops-chat-chips{display:none}
   .studio-ops-clip-preview{max-height:96px}
   .studio-ops-attach-btn span{display:inline}
+  .studio-ops-bubble{max-width:100%}
 }
