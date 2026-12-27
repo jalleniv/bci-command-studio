@@ -29,6 +29,20 @@
   ];
   const MARKETING_BOT_NAMES = new Set(FALLBACK_BOTS.map((name) => name.toLowerCase()));
   const MARKETING_BOT_SLUGS = new Set(FALLBACK_BOTS.map((name) => slugifyBotName(name)));
+  const MARKETING_BOT_LANES = {
+    "Head of Marketing": "Campaign & priority lead",
+    "Brand Strategist": "Brand voice & positioning",
+    "Content Strategist": "Hook, pacing & virality brief",
+    "Content Creator": "Script, captions & copy",
+    "Creative Designer": "Cuts, zooms, audio & render",
+    "Social Media Manager": "Platform formatting & publish prep",
+    "Content Research Analyst": "Audience & proof insights",
+    "Trend Scout": "Trend format & retention mechanics",
+    "Paid Ads Manager": "Paid hook & ad-readiness",
+    "Personal Brand": "Founder voice & image",
+    "Customer Proof Desk": "Claims & compliance check",
+  };
+  const PARALLEL_EDIT_MODE = "all_11_bots";
   const LS_SOCIALS = "bci.studio.socials";
   const LS_POSTS = "bci.studio.posts";
   const LS_EDITS = "bci.studio.edits";
@@ -43,6 +57,11 @@
   const GENERAL_CLIP_TITLE = "General / New Video";
   const CHAT_PLACEHOLDER = "Tell the bot how you want the video or what to switch...";
   const CHAT_CHIPS = ["Make the hook punchier", "Cut the pause at 0:04", "Swap the caption"];
+  const CLIP_FOLDERS = ["Founders On-Camera", "Deal Stories", "Shop B-Roll", "Raven Demos"];
+  const DEFAULT_UPLOAD_FOLDER = "Founders On-Camera";
+  const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+  const ALLOWED_MIME = new Set(["video/mp4", "video/webm", "video/quicktime", "image/jpeg", "image/png", "image/webp"]);
+  const FILE_ACCEPT = "video/mp4,video/webm,video/quicktime,image/jpeg,image/png,image/webp";
 
   const state = {
     view: null,
@@ -63,6 +82,10 @@
     postWarning: "",
     testResults: {},
     listening: false,
+    pendingAttach: null,
+    uploadStatus: "",
+    uploadBusy: false,
+    attachError: "",
   };
 
   function loadJson(key, fallback) {
@@ -254,7 +277,18 @@
       const clean = String(title || "").trim();
       if (!clean || seen.has(clean.toLowerCase())) return;
       seen.add(clean.toLowerCase());
-      clips.push({ id: clipIdFromTitle(clean), title: clean, url: (extra && extra.url) || clipUrlFromDom(clean), workspaceId: extra && extra.workspaceId });
+      clips.push({
+        id: clipIdFromTitle(clean),
+        title: clean,
+        url: (extra && extra.url) || clipUrlFromDom(clean),
+        workspaceId: extra && extra.workspaceId,
+        status: extra && extra.status,
+        processingStatus: extra && extra.processingStatus,
+        rawUrl: extra && extra.rawUrl,
+        renderedUrl: extra && extra.renderedUrl,
+        folder: extra && extra.folder,
+        mime: extra && extra.mime,
+      });
     };
     (state.clips || []).forEach((clip) => remember(clip.title, clip));
     document.querySelectorAll(".clip-slot strong, .clip-row strong, .library-card strong, .cut-card strong").forEach((el) => {
@@ -279,6 +313,166 @@
     const date = new Date(value);
     if (Number.isNaN(date.getTime())) return "";
     return date.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  }
+  function mapWorkspaceClip(clip) {
+    return {
+      id: clipIdFromTitle(clip.title),
+      title: String(clip.title).trim(),
+      url: clip.rendered_url || clip.raw_url || "",
+      workspaceId: clip.id,
+      status: clip.status || "raw",
+      processingStatus: clip.processing_status || "",
+      rawUrl: clip.raw_url || "",
+      renderedUrl: clip.rendered_url || "",
+      folder: clip.folder || "",
+      mime: clip.mime || "",
+    };
+  }
+  function formatBytes(bytes) {
+    const size = Number(bytes) || 0;
+    if (size < 1024) return size + " B";
+    if (size < 1024 * 1024) return (size / 1024).toFixed(1) + " KB";
+    return (size / (1024 * 1024)).toFixed(1) + " MB";
+  }
+  function mimeFromFile(file) {
+    const type = String((file && file.type) || "").toLowerCase();
+    if (ALLOWED_MIME.has(type)) return type;
+    const name = String((file && file.name) || "").toLowerCase();
+    if (name.endsWith(".mp4")) return "video/mp4";
+    if (name.endsWith(".webm")) return "video/webm";
+    if (name.endsWith(".mov") || name.endsWith(".qt")) return "video/quicktime";
+    if (name.endsWith(".jpg") || name.endsWith(".jpeg")) return "image/jpeg";
+    if (name.endsWith(".png")) return "image/png";
+    if (name.endsWith(".webp")) return "image/webp";
+    return type;
+  }
+  function titleFromFilename(name) {
+    return String(name || "clip").replace(/\.[^.]+$/, "").trim().slice(0, 120) || "Uploaded clip";
+  }
+  function selectedChatClip() {
+    return chatClips().find((clip) => clip.id === state.chatClipId) || null;
+  }
+  function parallelEditBots(status) {
+    return FALLBACK_BOTS.map((name) => ({
+      name,
+      slug: slugifyBotName(name),
+      role: MARKETING_BOT_LANES[name] || "Marketing lane",
+      status: status || "ready",
+    }));
+  }
+  function assignedBotsForThread(thread) {
+    const lastBot = [...(thread || [])].reverse().find((msg) => msg && msg.role === "bot" && Array.isArray(msg.assignedBots) && msg.assignedBots.length);
+    if (lastBot) return lastBot.assignedBots;
+    const working = (thread || []).some((msg) => msg && (msg.role === "founder" || msg.parallelMode === PARALLEL_EDIT_MODE));
+    return parallelEditBots(working ? "working" : "ready");
+  }
+  function botLaneChipsHtml(bots) {
+    return `<div class="studio-ops-bot-lanes">${(bots || []).map((bot) => `<span class="studio-ops-bot-lane" title="${escapeAttr((bot.role || "") + " · " + (bot.status || "working"))}">
+      <strong>${escapeHtml(bot.name || "")}</strong>
+      <em>${escapeHtml(bot.role || "")}</em>
+      <i>${escapeHtml(bot.status || "working")}</i>
+    </span>`).join("")}</div>`;
+  }
+  function parallelBotsBarHtml(thread) {
+    const bots = assignedBotsForThread(thread);
+    const working = bots.some((bot) => String(bot.status || "").toLowerCase() === "working");
+    return `<div class="studio-ops-parallel-bots" id="studio-ops-parallel-bots">
+      <div class="studio-ops-parallel-head">
+        <strong>All 11 Marketing Bots — Working in Parallel</strong>
+        <span class="meta">${working ? "Every lane is on this video now." : "Send a prompt and every lane starts at once."}</span>
+      </div>
+      ${botLaneChipsHtml(bots)}
+    </div>`;
+  }
+  function clipStatusLabel(clip) {
+    if (!clip || clip.id === GENERAL_CLIP_ID) return "";
+    const status = String(clip.status || "").toLowerCase();
+    const processing = String(clip.processingStatus || "").toLowerCase();
+    if (status === "finished") return "Ready";
+    if (status === "cutting" || processing === "bot_working") return "Cutting";
+    return "Raw";
+  }
+  function clipPreviewUrl(clip) {
+    if (!clip) return "";
+    return clip.renderedUrl || clip.rawUrl || clip.url || "";
+  }
+  async function readVideoMeta(file) {
+    if (!file || !String(file.type || mimeFromFile(file)).startsWith("video/")) {
+      return { durationSec: null, width: null, height: null, thumbBase64: null };
+    }
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const video = document.createElement("video");
+      video.preload = "metadata";
+      video.muted = true;
+      video.playsInline = true;
+      video.src = objectUrl;
+      await new Promise((resolve, reject) => {
+        const timer = window.setTimeout(() => reject(new Error("timeout")), 8000);
+        video.onloadedmetadata = () => { window.clearTimeout(timer); resolve(); };
+        video.onerror = () => { window.clearTimeout(timer); reject(new Error("video error")); };
+      });
+      const durationSec = Number.isFinite(video.duration) ? Math.round(video.duration * 100) / 100 : null;
+      const width = video.videoWidth || null;
+      const height = video.videoHeight || null;
+      let thumbBase64 = null;
+      try {
+        const seekTo = durationSec && durationSec > 1 ? Math.min(1, durationSec * 0.2) : 0;
+        await new Promise((resolve) => {
+          const timer = window.setTimeout(() => resolve(), 4000);
+          video.onseeked = () => { window.clearTimeout(timer); resolve(); };
+          video.currentTime = seekTo;
+        });
+        if (video.videoWidth > 0 && video.videoHeight > 0) {
+          const scale = Math.min(1, 480 / video.videoWidth);
+          const canvas = document.createElement("canvas");
+          canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+          canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+          const ctx = canvas.getContext("2d");
+          if (ctx) {
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            thumbBase64 = canvas.toDataURL("image/jpeg", 0.8);
+          }
+        }
+      } catch { /* thumbnail is optional */ }
+      return { durationSec, width, height, thumbBase64 };
+    } catch {
+      return { durationSec: null, width: null, height: null, thumbBase64: null };
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
+  function putWithProgress(url, file, mime, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("PUT", url);
+      xhr.setRequestHeader("content-type", mime);
+      xhr.setRequestHeader("x-upsert", "true");
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && typeof onProgress === "function") {
+          onProgress(Math.round((ev.loaded / ev.total) * 100));
+        }
+      };
+      xhr.onload = () => resolve(xhr.status >= 200 && xhr.status < 300);
+      xhr.onerror = () => reject(new Error("Direct upload to storage failed. Please try a file under 50 MB."));
+      xhr.send(file);
+    });
+  }
+  function setChatUploadUi(status, error) {
+    state.uploadStatus = status || "";
+    if (typeof error === "string") state.attachError = error;
+    const statusEl = document.getElementById("studio-ops-upload-status");
+    if (statusEl) statusEl.textContent = state.uploadStatus;
+    const errorEl = document.getElementById("studio-ops-attach-error");
+    if (errorEl) {
+      errorEl.hidden = !state.attachError;
+      errorEl.textContent = state.attachError || "";
+    }
+  }
+  function refreshChatPanel() {
+    const panel = document.getElementById("studio-ops-panel");
+    if (panel) panel.dataset.sig = "";
+    renderPanel();
   }
   function platformLabel(id) {
     return (PLATFORMS.find((p) => p.id === id) || {}).label || id;
@@ -355,12 +549,7 @@
       if (Array.isArray(workspace.clips)) {
         state.clips = workspace.clips
           .filter((clip) => clip && clip.title)
-          .map((clip) => ({
-            id: clipIdFromTitle(clip.title),
-            title: String(clip.title).trim(),
-            url: clip.rendered_url || clip.raw_url || "",
-            workspaceId: clip.id,
-          }));
+          .map(mapWorkspaceClip);
       }
     } catch { /* clip list can still come from the page */ }
     try {
@@ -621,6 +810,13 @@
       lastMsg.id || lastMsg.createdAt || "",
       chatClips().map((c) => c.id).join(","),
       state.listening ? "1" : "0",
+      state.pendingAttach ? (state.pendingAttach.name + ":" + state.pendingAttach.size + ":" + state.pendingAttach.folder) : "",
+      state.uploadStatus || "",
+      state.attachError || "",
+      state.uploadBusy ? "1" : "0",
+      clipStatusLabel(selectedChatClip()),
+      clipPreviewUrl(selectedChatClip()),
+      assignedBotsForThread(state.edits[state.chatClipId] || []).map((bot) => bot.status).join(","),
     ].join("|");
     if (host.dataset.view === state.view && host.dataset.sig === signature && host.innerHTML) return;
     const draftEl = host.querySelector("#studio-ops-chat-input");
@@ -1091,39 +1287,103 @@
     }
   }
 
+  function clipBarHtml() {
+    const clip = selectedChatClip();
+    if (!clip || clip.id === GENERAL_CLIP_ID) {
+      return `<div class="studio-ops-clip-bar is-empty">
+        <div>
+          <strong>General / New Video</strong>
+          <span class="meta">Attach a raw video, then tell the bot how you want it cut.</span>
+        </div>
+      </div>`;
+    }
+    const status = clipStatusLabel(clip) || "Raw";
+    const preview = clipPreviewUrl(clip);
+    const mime = String(clip.mime || "");
+    const isImage = mime.startsWith("image/");
+    const player = preview
+      ? (isImage
+        ? `<img class="studio-ops-clip-preview" src="${escapeAttr(preview)}" alt="${escapeAttr(clip.title)}">`
+        : `<video class="studio-ops-clip-preview" src="${escapeAttr(preview)}" controls playsinline preload="metadata"></video>`)
+      : "";
+    const watch = preview
+      ? `<a class="ghost studio-ops-watch" href="${escapeAttr(preview)}" target="_blank" rel="noopener">Watch</a>`
+      : "";
+    return `<div class="studio-ops-clip-bar">
+      <div class="studio-ops-clip-meta">
+        <strong>${escapeHtml(clip.title)}</strong>
+        <span class="studio-ops-clip-status">${escapeHtml(status)}</span>
+        ${clip.folder ? `<span class="meta">${escapeHtml(clip.folder)}</span>` : ""}
+        ${watch}
+      </div>
+      ${player}
+    </div>`;
+  }
+
+  function pendingAttachHtml() {
+    const pending = state.pendingAttach;
+    if (!pending) {
+      return `${state.attachError ? `<p class="studio-ops-attach-error" id="studio-ops-attach-error">${escapeHtml(state.attachError)}</p>` : `<p class="studio-ops-attach-error" id="studio-ops-attach-error" hidden></p>`}
+        <p class="meta studio-ops-upload-status" id="studio-ops-upload-status">${escapeHtml(state.uploadStatus || "")}</p>`;
+    }
+    return `<div class="studio-ops-attach-pill" id="studio-ops-attach-pill">
+        <div class="studio-ops-attach-copy">
+          <strong>${escapeHtml(pending.name)}</strong>
+          <span class="meta">${escapeHtml(formatBytes(pending.size))}</span>
+        </div>
+        <label class="meta studio-ops-attach-folder">Folder
+          <select id="studio-ops-attach-folder"${state.uploadBusy ? " disabled" : ""}>
+            ${CLIP_FOLDERS.map((folder) => `<option value="${escapeAttr(folder)}" ${folder === pending.folder ? "selected" : ""}>${escapeHtml(folder)}</option>`).join("")}
+          </select>
+        </label>
+        <button type="button" class="ghost studio-ops-attach-remove" id="studio-ops-attach-remove" aria-label="Remove attached video"${state.uploadBusy ? " disabled" : ""}>×</button>
+      </div>
+      <p class="studio-ops-attach-error" id="studio-ops-attach-error"${state.attachError ? "" : " hidden"}>${escapeHtml(state.attachError || "")}</p>
+      <p class="meta studio-ops-upload-status" id="studio-ops-upload-status">${escapeHtml(state.uploadStatus || "")}</p>`;
+  }
+
   function chatHtml() {
     const clips = ensureClip();
     const thread = state.edits[state.chatClipId] || [];
     const bubbles = thread.length
       ? thread.map(bubbleHtml).join("")
-      : `<div class="studio-ops-bubble bot">Hi ${escapeHtml(founderName())}. Tell me how you want ${escapeHtml(state.chatClipTitle)} to look, or anything you want switched.<span class="meta">Creative Designer</span></div>`;
-    return `<div class="panel studio-ops-chat studio-ops-chat-view">
+      : `<div class="studio-ops-bubble bot">Hi ${escapeHtml(founderName())}. Tell me how you want ${escapeHtml(state.chatClipTitle)} to look, or anything you want switched. All 11 marketing bots will work on it in parallel.<span class="meta">All 11 Marketing Bots</span></div>`;
+    return `<div class="panel studio-ops-chat studio-ops-chat-view" id="studio-ops-chat-drop">
       <div class="studio-ops-chat-head">
         <div>
           <h2>Video Edit Chat</h2>
-          <p class="studio-ops-chat-sub">Tell the bot how you want the video to look or anything you want switched.</p>
+          <p class="studio-ops-chat-sub">Drop a raw video here or attach one, then tell the bot how you want it cut — before and after the edit.</p>
         </div>
         <label class="meta studio-ops-chat-picker">Video
           <select id="studio-ops-chat-clip">${clips.map((c) => `<option value="${escapeAttr(c.id)}" ${c.id === state.chatClipId ? "selected" : ""}>${escapeHtml(c.title)}</option>`).join("")}</select>
         </label>
       </div>
+      ${clipBarHtml()}
+      ${parallelBotsBarHtml(thread)}
       <div class="studio-ops-thread" id="studio-ops-thread">${bubbles}</div>
       <div class="studio-ops-chat-chips" aria-hidden="true">
         ${CHAT_CHIPS.map((chip) => `<button type="button" class="studio-ops-chip" data-chip="${escapeAttr(chip)}">${escapeHtml(chip)}</button>`).join("")}
       </div>
+      ${pendingAttachHtml()}
       <form class="studio-ops-composer" id="studio-ops-composer">
-        <textarea id="studio-ops-chat-input" rows="1" placeholder="${escapeAttr(CHAT_PLACEHOLDER)}"></textarea>
-        <button type="button" class="ghost${state.listening ? " is-listening" : ""}" id="studio-ops-mic">${state.listening ? "Listening" : "Mic"}</button>
-        <button type="submit" class="amber-btn">Send</button>
+        <textarea id="studio-ops-chat-input" rows="1" placeholder="${escapeAttr(CHAT_PLACEHOLDER)}"${state.uploadBusy ? " disabled" : ""}></textarea>
+        <input id="studio-ops-attach-input" type="file" accept="${FILE_ACCEPT}" hidden>
+        <button type="button" class="ghost studio-ops-attach-btn" id="studio-ops-attach"${state.uploadBusy ? " disabled" : ""}>
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M16.5 6.5v9.25a4.25 4.25 0 1 1-8.5 0V6a2.75 2.75 0 1 1 5.5 0v9.25a1.25 1.25 0 1 1-2.5 0V7h-1.5v8.25a2.75 2.75 0 1 0 5.5 0V6a4.25 4.25 0 1 0-8.5 0v9.75a5.75 5.75 0 1 0 11.5 0V6.5H16.5z"/></svg>
+          <span>Attach Video</span>
+        </button>
+        <button type="button" class="ghost${state.listening ? " is-listening" : ""}" id="studio-ops-mic"${state.uploadBusy ? " disabled" : ""}>${state.listening ? "Listening" : "Mic"}</button>
+        <button type="submit" class="amber-btn"${state.uploadBusy ? " disabled" : ""}>${state.uploadBusy ? "Uploading" : "Send"}</button>
       </form>
     </div>`;
   }
 
   function bubbleHtml(msg) {
     const role = msg.role === "founder" ? "founder" : "bot";
-    const who = role === "founder" ? (msg.founder || founderName()) : (msg.assignedBot || "Creative Designer");
+    const who = role === "founder" ? (msg.founder || founderName()) : (msg.assignedBot || "All 11 Marketing Bots");
     const when = formatChatTime(msg.createdAt);
-    return `<div class="studio-ops-bubble ${role}">${escapeHtml(msg.message || "")}<span class="meta">${escapeHtml(who)}${when ? " · " + escapeHtml(when) : ""}</span></div>`;
+    const lanes = role === "bot" ? botLaneChipsHtml(Array.isArray(msg.assignedBots) && msg.assignedBots.length ? msg.assignedBots : parallelEditBots("working")) : "";
+    return `<div class="studio-ops-bubble ${role}">${escapeHtml(msg.message || "")}${lanes}<span class="meta">${escapeHtml(who)}${when ? " · " + escapeHtml(when) : ""}</span></div>`;
   }
 
   function bindChat(host) {
@@ -1158,42 +1418,221 @@
     });
     const mic = host.querySelector("#studio-ops-mic");
     if (mic) mic.addEventListener("click", () => startMic(host));
+    const attachBtn = host.querySelector("#studio-ops-attach");
+    const attachInput = host.querySelector("#studio-ops-attach-input");
+    if (attachBtn && attachInput) {
+      attachBtn.addEventListener("click", () => attachInput.click());
+      attachInput.addEventListener("change", () => {
+        const file = attachInput.files && attachInput.files[0];
+        if (file) queuePendingAttach(file);
+        attachInput.value = "";
+      });
+    }
+    const folder = host.querySelector("#studio-ops-attach-folder");
+    if (folder) folder.addEventListener("change", () => {
+      if (state.pendingAttach) state.pendingAttach.folder = folder.value || DEFAULT_UPLOAD_FOLDER;
+    });
+    const remove = host.querySelector("#studio-ops-attach-remove");
+    if (remove) remove.addEventListener("click", () => {
+      state.pendingAttach = null;
+      state.attachError = "";
+      state.uploadStatus = "";
+      refreshChatPanel();
+    });
+    bindChatDrop(host.querySelector("#studio-ops-chat-drop") || host);
+  }
+
+  function bindChatDrop(target) {
+    if (!target || target.dataset.dropBound === "1") return;
+    target.dataset.dropBound = "1";
+    let dragDepth = 0;
+    const hasFiles = (ev) => ev.dataTransfer && [...(ev.dataTransfer.types || [])].includes("Files");
+    target.addEventListener("dragenter", (ev) => {
+      if (!hasFiles(ev)) return;
+      ev.preventDefault();
+      dragDepth += 1;
+      target.classList.add("is-drop-target");
+    });
+    target.addEventListener("dragover", (ev) => {
+      if (!hasFiles(ev)) return;
+      ev.preventDefault();
+      ev.dataTransfer.dropEffect = "copy";
+      target.classList.add("is-drop-target");
+    });
+    target.addEventListener("dragleave", (ev) => {
+      if (!hasFiles(ev)) return;
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) target.classList.remove("is-drop-target");
+    });
+    target.addEventListener("drop", (ev) => {
+      if (!hasFiles(ev)) return;
+      ev.preventDefault();
+      dragDepth = 0;
+      target.classList.remove("is-drop-target");
+      const file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+      if (file) queuePendingAttach(file);
+    });
+  }
+
+  function queuePendingAttach(file) {
+    const mime = mimeFromFile(file);
+    if (!ALLOWED_MIME.has(mime)) {
+      state.attachError = "Use MP4, WebM, MOV, JPEG, PNG, or WebP.";
+      refreshChatPanel();
+      return;
+    }
+    if (!file.size) {
+      state.attachError = "That file is empty.";
+      refreshChatPanel();
+      return;
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      state.attachError = "File must be between 1 byte and 50 MB.";
+      refreshChatPanel();
+      return;
+    }
+    state.pendingAttach = {
+      file,
+      name: file.name,
+      size: file.size,
+      mime,
+      folder: (state.pendingAttach && state.pendingAttach.folder) || DEFAULT_UPLOAD_FOLDER,
+    };
+    state.attachError = "";
+    state.uploadStatus = "";
+    refreshChatPanel();
+  }
+
+  async function uploadPendingAttach() {
+    const pending = state.pendingAttach;
+    if (!pending || !pending.file) return null;
+    const folder = CLIP_FOLDERS.includes(pending.folder) ? pending.folder : DEFAULT_UPLOAD_FOLDER;
+    const mime = pending.mime || mimeFromFile(pending.file);
+    const title = titleFromFilename(pending.name);
+    state.uploadBusy = true;
+    setChatUploadUi("Preparing upload…", "");
+    refreshChatPanel();
+    try {
+      const meta = await readVideoMeta(pending.file);
+      const signed = await api("/api/clips/upload-url", {
+        method: "POST",
+        body: JSON.stringify({
+          filename: pending.name,
+          mime,
+          sizeBytes: pending.file.size,
+          folder,
+          title,
+        }),
+      });
+      if (!signed.uploadUrl) throw new Error("Could not prepare clip upload.");
+      setChatUploadUi("Uploading 0%…");
+      const uploaded = await putWithProgress(signed.uploadUrl, pending.file, mime, (pct) => {
+        setChatUploadUi("Uploading " + pct + "%…");
+      });
+      if (!uploaded) throw new Error("Direct upload to storage failed. Please try a file under 50 MB.");
+      setChatUploadUi("Saving clip…");
+      const complete = await api("/api/clips/upload-complete", {
+        method: "POST",
+        body: JSON.stringify({
+          clipId: signed.clipId,
+          storagePath: signed.storagePath,
+          filename: pending.name,
+          mime,
+          sizeBytes: pending.file.size,
+          folder,
+          title,
+          durationSec: meta.durationSec,
+          width: meta.width,
+          height: meta.height,
+          thumbBase64: meta.thumbBase64,
+        }),
+      });
+      if (Array.isArray(complete.clips)) {
+        state.clips = complete.clips.filter((clip) => clip && clip.title).map(mapWorkspaceClip);
+      }
+      const saved = (complete.clips || []).find((clip) => clip.id === complete.uploadedClipId)
+        || { id: complete.uploadedClipId, title, status: "raw", folder, mime, raw_url: "", rendered_url: "" };
+      const mapped = mapWorkspaceClip({
+        ...saved,
+        title: saved.title || title,
+        status: saved.status || "raw",
+        folder: saved.folder || folder,
+        mime: saved.mime || mime,
+      });
+      if (!state.clips.some((clip) => clip.workspaceId === mapped.workspaceId || clip.id === mapped.id)) {
+        state.clips = [mapped, ...(state.clips || [])];
+      }
+      state.chatClipId = mapped.id;
+      state.chatClipTitle = mapped.title;
+      state.pendingAttach = null;
+      state.uploadStatus = "Uploaded " + pending.name;
+      state.attachError = "";
+      return mapped;
+    } catch (err) {
+      state.attachError = (err && err.message) || "Could not upload that video.";
+      state.uploadStatus = "";
+      throw err;
+    } finally {
+      state.uploadBusy = false;
+    }
   }
 
   async function refreshChatHistory() {
     if (!tokenFromSession()) return;
     try {
+      const workspace = await api("/api/workspace");
+      if (Array.isArray(workspace.clips)) {
+        state.clips = workspace.clips.filter((clip) => clip && clip.title).map(mapWorkspaceClip);
+      }
+    } catch { /* clip preview can stay on the last copy */ }
+    try {
       const data = await api("/api/studio/edits");
       if (data.edits) {
         state.edits = data.edits;
         saveJson(LS_EDITS, state.edits);
-        const panel = document.getElementById("studio-ops-panel");
-        if (panel && state.view === "chat" && !panel.contains(document.activeElement)) {
-          panel.dataset.sig = "";
-          renderPanel();
-        }
       }
     } catch { /* keep the local shared copy */ }
+    const panel = document.getElementById("studio-ops-panel");
+    if (panel && state.view === "chat" && !panel.contains(document.activeElement) && !state.uploadBusy) {
+      panel.dataset.sig = "";
+      renderPanel();
+    }
   }
 
   async function sendEdit(host) {
+    if (state.uploadBusy) return;
     const input = host.querySelector("#studio-ops-chat-input");
-    const message = (input && input.value || "").trim();
-    if (!message) return;
+    let message = (input && input.value || "").trim();
+    const pendingName = state.pendingAttach && state.pendingAttach.name;
+    if (!message && !pendingName) return;
+    if (pendingName) {
+      try {
+        await uploadPendingAttach();
+      } catch {
+        refreshChatPanel();
+        return;
+      }
+      if (!message) message = "Uploaded raw video: " + pendingName;
+    }
     const clipId = state.chatClipId || GENERAL_CLIP_ID;
     const clipTitle = state.chatClipTitle || GENERAL_CLIP_TITLE;
     const thread = state.edits[clipId] ? state.edits[clipId].slice() : [];
     thread.push({ role: "founder", founder: founderName(), message, clipId, clipTitle, createdAt: new Date().toISOString() });
     thread.push({
       role: "bot",
-      assignedBot: "Creative Designer",
-      message: "Got it. Logging this for Creative Designer on “" + clipTitle + "”…",
+      assignedBot: "All 11 Marketing Bots",
+      parallelMode: PARALLEL_EDIT_MODE,
+      assignedBots: parallelEditBots("working"),
+      message: "Got it. All 11 marketing bots are working in parallel on “" + clipTitle + "”…",
       createdAt: new Date().toISOString(),
     });
     state.edits[clipId] = thread;
     saveJson(LS_EDITS, state.edits);
-    if (input) input.value = "";
     state.chatDraft = "";
+    state.uploadStatus = "";
+    const liveInput = document.querySelector("#studio-ops-chat-input");
+    if (liveInput) liveInput.value = "";
+    if (input && input !== liveInput) input.value = "";
     const panel = document.getElementById("studio-ops-panel");
     if (panel) panel.dataset.sig = "";
     renderPanel();
@@ -1211,7 +1650,9 @@
       } else {
         thread[thread.length - 1] = {
           role: "bot",
-          assignedBot: "Creative Designer",
+          assignedBot: "All 11 Marketing Bots",
+          parallelMode: PARALLEL_EDIT_MODE,
+          assignedBots: Array.isArray(data.assignedBots) ? data.assignedBots : parallelEditBots("working"),
           message: data.confirmation || "Logged your edit request.",
           createdAt: new Date().toISOString(),
         };
@@ -1221,8 +1662,10 @@
     } catch {
       thread[thread.length - 1] = {
         role: "bot",
-        assignedBot: "Creative Designer",
-        message: "Logged on this device for " + clipTitle + ". The studio will sync this edit request when the connection is back.",
+        assignedBot: "All 11 Marketing Bots",
+        parallelMode: PARALLEL_EDIT_MODE,
+        assignedBots: parallelEditBots("working"),
+        message: "Logged on this device for " + clipTitle + ". All 11 marketing bots will sync this edit request when the connection is back.",
         createdAt: new Date().toISOString(),
       };
       state.edits[clipId] = thread;
