@@ -1901,6 +1901,25 @@ async function withAssetContentType(request, response, env, assetPath) {
   return withVersionedEtag(new Response(noBody ? null : body, { status: response.status, statusText: response.statusText, headers }));
 }
 
+function withAssetCacheHeaders(request, response) {
+  if (!response || response.status === 101 || response.webSocket) return response;
+  const url = new URL(request.url);
+  const path = url.pathname;
+  const type = String(response.headers.get("content-type") || "").toLowerCase();
+  const headers = new Headers(response.headers);
+  const isHtml = type.includes("text/html") || path === "/" || path.endsWith(".html") || (!path.split("/").pop().includes(".") && response.status >= 200 && response.status < 300);
+  const isCode = /\.(?:js|css|mjs)$/i.test(path) || type.includes("javascript") || type.includes("text/css");
+  if (isHtml) {
+    headers.set("cache-control", "no-store, no-cache, must-revalidate");
+    headers.set("pragma", "no-cache");
+    headers.set("expires", "0");
+  } else if (isCode) {
+    headers.set("cache-control", "no-cache, must-revalidate");
+  }
+  const noBody = request.method.toUpperCase() === "HEAD" || response.status === 204 || response.status === 304 || response.body === null;
+  return new Response(noBody ? null : response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -1914,9 +1933,9 @@ export default {
       // single-page-application did before the Worker ran first). Fetch "/" rather than
       // "/index.html", which the asset server answers with a 307 redirect to "/".
       if (assetRes.status === 404) {
-        return withAssetContentType(request, await fetchAssetFresh(request, env, new URL("/", url)), env);
+        return withAssetCacheHeaders(request, await withAssetContentType(request, await fetchAssetFresh(request, env, new URL("/", url)), env));
       }
-      return withAssetContentType(request, assetRes, env);
+      return withAssetCacheHeaders(request, await withAssetContentType(request, assetRes, env));
     }
 
     try {

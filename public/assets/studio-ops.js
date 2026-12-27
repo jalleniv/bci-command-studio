@@ -52,6 +52,7 @@
   const NAV_WRAP = "studio-ops-nav-wrap";
   const HEADER_POST = "studio-ops-header-post";
   const HEADER_CHAT = "studio-ops-header-chat";
+  const HEADER_SOCIALS = "studio-ops-header-socials";
   const TEXT_POST_ID = "text-link-post";
   const GENERAL_CLIP_ID = "general-new-video";
   const GENERAL_CLIP_TITLE = "General / New Video";
@@ -245,17 +246,26 @@
     const bot = state.socials?.groups?.[groupId]?.bot;
     return (bot && String(bot).trim()) || "Not set — add personal bot";
   }
-  function tokenFromSession() {
+  function tokenFromStore(store) {
     try {
-      for (let i = 0; i < sessionStorage.length; i++) {
-        const key = sessionStorage.key(i) || "";
+      for (let i = 0; i < store.length; i++) {
+        const key = store.key(i) || "";
         if (!key.includes("auth-token")) continue;
-        const parsed = JSON.parse(sessionStorage.getItem(key) || "null");
+        const parsed = JSON.parse(store.getItem(key) || "null");
         const token = parsed?.access_token || parsed?.currentSession?.access_token;
         if (token) return token;
       }
     } catch { /* ignore */ }
     return null;
+  }
+  function tokenFromSession() {
+    return tokenFromStore(sessionStorage) || tokenFromStore(localStorage);
+  }
+  function socialsEditorBusy() {
+    if (state.view !== "socials") return false;
+    const panel = document.getElementById("studio-ops-panel");
+    const active = document.activeElement;
+    return Boolean(panel && active && panel.contains(active) && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName));
   }
   async function api(path, opts) {
     const headers = new Headers((opts && opts.headers) || {});
@@ -789,7 +799,7 @@
     if (!tokenFromSession()) return;
     try {
       const data = await api("/api/studio/state");
-      if (data.socials) { state.socials = normalizeSocials(data.socials); saveJson(LS_SOCIALS, state.socials); }
+      if (data.socials && !socialsEditorBusy()) { state.socials = normalizeSocials(data.socials); saveJson(LS_SOCIALS, state.socials); }
       if (Array.isArray(data.posts)) { state.posts = data.posts; saveJson(LS_POSTS, state.posts); }
       if (data.edits) { state.edits = data.edits; saveJson(LS_EDITS, state.edits); }
       if (Array.isArray(data.bots) && data.bots.length) state.bots = filterMarketingBotNames(data.bots);
@@ -845,6 +855,8 @@
     if (headerBtn) headerBtn.classList.toggle("is-active", view === "post");
     const headerChat = document.getElementById(HEADER_CHAT);
     if (headerChat) headerChat.classList.toggle("is-active", view === "chat");
+    const headerSocials = document.getElementById(HEADER_SOCIALS);
+    if (headerSocials) headerSocials.classList.toggle("is-active", view === "socials");
     const panel = document.getElementById("studio-ops-panel");
     if (panel) panel.dataset.sig = "";
     const chat = document.getElementById("studio-ops-chat");
@@ -943,6 +955,17 @@
       const chatBtn = document.getElementById(HEADER_CHAT);
       if (topRight) topRight.insertBefore(btn, chatBtn ? chatBtn.nextSibling : topRight.firstChild);
       else topbar.appendChild(btn);
+    }
+    if (!document.getElementById(HEADER_SOCIALS)) {
+      const socialsBtn = document.createElement("button");
+      socialsBtn.type = "button";
+      socialsBtn.id = HEADER_SOCIALS;
+      socialsBtn.className = "ghost studio-ops-header-socials";
+      socialsBtn.textContent = "Socials & Bots";
+      socialsBtn.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); setOpsView("socials"); });
+      const postBtn = document.getElementById(HEADER_POST);
+      if (topRight) topRight.insertBefore(socialsBtn, postBtn ? postBtn.nextSibling : topRight.firstChild);
+      else topbar.appendChild(socialsBtn);
     }
   }
 
@@ -2368,26 +2391,70 @@
       }
       if (monitorPreviewOpen()) exitMonitorPreview();
     });
-    document.addEventListener("visibilitychange", () => {
-      if (document.hidden) stopLiveProgress();
-      else if (state.view === "chat") {
-        void refreshChatHistory();
-        startLiveProgress();
+    const resumeStudio = () => {
+      if (document.hidden) {
+        stopLiveProgress();
+        return;
       }
-    });
+      void hydrate().then(() => {
+        tick();
+        const panel = document.getElementById("studio-ops-panel");
+        if (panel && state.view && !socialsEditorBusy()) {
+          panel.dataset.sig = "";
+          renderPanel();
+        }
+        if (state.view === "chat") {
+          void refreshChatHistory();
+          startLiveProgress();
+        }
+      });
+    };
+    document.addEventListener("visibilitychange", resumeStudio);
+    window.addEventListener("pageshow", resumeStudio);
+    window.addEventListener("focus", resumeStudio);
     const obs = new MutationObserver(() => tick());
     obs.observe(document.documentElement, { childList: true, subtree: true });
     tick();
     let hydrated = false;
+    let hydrating = false;
     const tryHydrate = () => {
-      if (hydrated || !document.querySelector(".studio")) return;
-      hydrated = true;
-      void hydrate().then(() => tick());
+      if (hydrated || hydrating || !document.querySelector(".studio")) return;
+      if (!tokenFromSession()) return;
+      hydrating = true;
+      void hydrate().then(() => {
+        hydrated = true;
+        hydrating = false;
+        tick();
+        startStudioSync();
+      }).catch(() => { hydrating = false; });
     };
     tryHydrate();
     const readyObs = new MutationObserver(() => tryHydrate());
     readyObs.observe(document.documentElement, { childList: true, subtree: true });
+    const hydrateWait = window.setInterval(() => {
+      if (hydrated) {
+        window.clearInterval(hydrateWait);
+        return;
+      }
+      tryHydrate();
+    }, 400);
     window.BCIStudioOps = { state, setOpsView, hydrate, tick, assignedBot, openChatForClip };
+  }
+
+  let studioSyncTimer = 0;
+  function startStudioSync() {
+    if (studioSyncTimer) return;
+    studioSyncTimer = window.setInterval(() => {
+      if (document.hidden || !tokenFromSession() || !document.querySelector(".studio")) return;
+      void hydrate().then(() => {
+        tick();
+        const panel = document.getElementById("studio-ops-panel");
+        if (!panel || !state.view || socialsEditorBusy()) return;
+        if (state.view === "chat" && panel.contains(document.activeElement)) return;
+        panel.dataset.sig = "";
+        renderPanel();
+      });
+    }, 4000);
   }
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
