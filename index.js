@@ -588,8 +588,8 @@ function defaultSocials() {
     groups: {
       bci: { id: "bci", label: STUDIO_GROUP_LABELS.bci, bot: "Social Media Manager", botLocked: true, platforms: structuredClone(platforms) },
       joe: { id: "joe", label: STUDIO_GROUP_LABELS.joe, bot: "Social Media Manager", botLocked: true, platforms: structuredClone(platforms) },
-      samuel: { id: "samuel", label: STUDIO_GROUP_LABELS.samuel, bot: "", botLocked: false, platforms: structuredClone(platforms) },
-      casey: { id: "casey", label: STUDIO_GROUP_LABELS.casey, bot: "", botLocked: false, platforms: structuredClone(platforms) },
+      samuel: { id: "samuel", label: STUDIO_GROUP_LABELS.samuel, bot: "", botId: "", webhookUrl: "", botLocked: false, personalBots: [], platforms: structuredClone(platforms) },
+      casey: { id: "casey", label: STUDIO_GROUP_LABELS.casey, bot: "", botId: "", webhookUrl: "", botLocked: false, personalBots: [], platforms: structuredClone(platforms) },
     },
   };
 }
@@ -611,6 +611,29 @@ function sanitizePlatform(raw) {
   return { handle, url, connected };
 }
 
+function sanitizeBotField(value, max = 80) {
+  return String(value ?? "").trim().slice(0, max);
+}
+
+function sanitizePersonalBots(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw.slice(0, 40)) {
+    const name = sanitizeBotField(item?.name, 80);
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      name,
+      botId: sanitizeBotField(item?.botId, 120),
+      webhookUrl: sanitizeBotField(item?.webhookUrl, 400),
+    });
+  }
+  return out;
+}
+
 function sanitizeSocials(raw) {
   const base = defaultSocials();
   const incoming = raw?.groups && typeof raw.groups === "object" ? raw.groups : {};
@@ -618,8 +641,18 @@ function sanitizeSocials(raw) {
     const src = incoming[id] || {};
     const group = base.groups[id];
     if (!group.botLocked) {
-      const bot = String(src.bot ?? group.bot ?? "").trim().slice(0, 80);
-      group.bot = ACTIVE_BOTS.includes(bot) ? bot : bot;
+      group.personalBots = sanitizePersonalBots(src.personalBots);
+      group.bot = sanitizeBotField(src.bot ?? group.bot, 80);
+      group.botId = sanitizeBotField(src.botId, 120);
+      group.webhookUrl = sanitizeBotField(src.webhookUrl, 400);
+      if (group.bot && !group.personalBots.some((b) => b.name === group.bot)) {
+        group.personalBots.push({ name: group.bot, botId: group.botId, webhookUrl: group.webhookUrl });
+      }
+      const selected = group.personalBots.find((b) => b.name === group.bot);
+      if (selected) {
+        if (!group.botId) group.botId = selected.botId;
+        if (!group.webhookUrl) group.webhookUrl = selected.webhookUrl;
+      }
     }
     const plats = src.platforms && typeof src.platforms === "object" ? src.platforms : {};
     for (const p of STUDIO_PLATFORMS) {
@@ -633,7 +666,7 @@ function assignedBotForGroup(socials, groupId) {
   const group = socials?.groups?.[groupId];
   if (!group) return "Social Media Manager";
   if (groupId === "bci" || groupId === "joe") return "Social Media Manager";
-  return String(group.bot || "").trim() || "Unassigned bot";
+  return String(group.bot || "").trim() || "Not set — add personal bot";
 }
 
 function mergeStudioState(raw) {
