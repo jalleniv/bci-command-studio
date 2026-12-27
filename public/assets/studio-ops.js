@@ -15,13 +15,20 @@
     { id: "casey", label: "Casey's Socials", lockedBot: null },
   ];
   const FALLBACK_BOTS = [
-    "Creative Designer", "Content Strategist", "Content Creator", "Social Media Manager",
-    "Brand Strategist", "Trend Scout", "Content Research Analyst", "Paid Ads Manager",
-    "Harvey Spector", "email assisstant", "Legal & Funding", "finances & Legal",
-    "outreach assistant", "Meeting Prep Buddy", "Pitch And Call Coach",
-    "Landing Page Copy Critic", "Community Operations Manager", "Customer Proof Desk",
-    "dr eggbot", "Personal Brand", "Social Risk Cleaner",
+    "Head of Marketing",
+    "Brand Strategist",
+    "Content Strategist",
+    "Content Creator",
+    "Creative Designer",
+    "Social Media Manager",
+    "Content Research Analyst",
+    "Trend Scout",
+    "Paid Ads Manager",
+    "Personal Brand",
+    "Customer Proof Desk",
   ];
+  const MARKETING_BOT_NAMES = new Set(FALLBACK_BOTS.map((name) => name.toLowerCase()));
+  const MARKETING_BOT_SLUGS = new Set(FALLBACK_BOTS.map((name) => slugifyBotName(name)));
   const LS_SOCIALS = "bci.studio.socials";
   const LS_POSTS = "bci.studio.posts";
   const LS_EDITS = "bci.studio.edits";
@@ -63,6 +70,35 @@
   }
   function clipIdFromTitle(title) {
     return String(title || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 60) || "clip";
+  }
+  function slugifyBotName(name) {
+    return String(name || "")
+      .toLowerCase()
+      .replace(/&/g, "and")
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "");
+  }
+  function isMarketingBotName(value) {
+    const raw = String(value || "").trim();
+    if (!raw) return false;
+    return MARKETING_BOT_NAMES.has(raw.toLowerCase()) || MARKETING_BOT_SLUGS.has(slugifyBotName(raw));
+  }
+  function filterMarketingBots(list) {
+    const incoming = Array.isArray(list) ? list : [];
+    return FALLBACK_BOTS.map((name) => {
+      const match = incoming.find((bot) => {
+        if (typeof bot === "string") return bot.trim().toLowerCase() === name.toLowerCase();
+        const botName = String(bot?.name ?? "").trim();
+        const botSlug = String(bot?.slug ?? slugifyBotName(botName)).trim();
+        return botName.toLowerCase() === name.toLowerCase() || botSlug === slugifyBotName(name);
+      });
+      if (!match) return name;
+      if (typeof match === "string") return name;
+      return { ...match, name, slug: match.slug || slugifyBotName(name), active: true };
+    });
+  }
+  function filterMarketingBotNames(list) {
+    return filterMarketingBots(list).map((bot) => (typeof bot === "string" ? bot : bot.name));
   }
   function sanitizePersonalBots(raw) {
     if (!Array.isArray(raw)) return [];
@@ -258,7 +294,7 @@
       if (data.socials) { state.socials = normalizeSocials(data.socials); saveJson(LS_SOCIALS, state.socials); }
       if (Array.isArray(data.posts)) { state.posts = data.posts; saveJson(LS_POSTS, state.posts); }
       if (data.edits) { state.edits = data.edits; saveJson(LS_EDITS, state.edits); }
-      if (Array.isArray(data.bots) && data.bots.length) state.bots = data.bots;
+      if (Array.isArray(data.bots) && data.bots.length) state.bots = filterMarketingBotNames(data.bots);
       if (data.botBridge) state.botBridge = data.botBridge;
       if (data.me) state.me = data.me;
     } catch {
@@ -1015,6 +1051,68 @@
     if (state.view) setOpsView(null);
   }
 
+  function filterBotSection() {
+    document.querySelectorAll(".bot-grid .bot-card").forEach((card) => {
+      const name = ((card.querySelector("strong") && card.querySelector("strong").textContent) || "").trim();
+      card.hidden = !isMarketingBotName(name);
+      card.style.display = card.hidden ? "none" : "";
+    });
+    document.querySelectorAll(".panel.archived").forEach((panel) => {
+      const name = ((panel.querySelector("strong") && panel.querySelector("strong").textContent) || "").trim();
+      const hide = Boolean(name) && !isMarketingBotName(name);
+      panel.hidden = hide;
+      panel.style.display = hide ? "none" : "";
+    });
+    document.querySelectorAll("select").forEach((sel) => {
+      if (sel.closest("#studio-ops-panel") || sel.closest("[data-personal-group]")) return;
+      const options = [...sel.options];
+      const looksLikeBotSelect = options.some((opt) => isMarketingBotName(opt.textContent) || isMarketingBotName(opt.value));
+      if (!looksLikeBotSelect) return;
+      options.forEach((opt) => {
+        const label = (opt.textContent || "").trim();
+        const value = (opt.value || "").trim();
+        if (!label || label === "All active bots") return;
+        if (isMarketingBotName(label) || isMarketingBotName(value)) {
+          opt.hidden = false;
+          opt.disabled = false;
+          return;
+        }
+        opt.hidden = true;
+        opt.disabled = true;
+      });
+    });
+  }
+
+  function installMarketingBotFetchFilter() {
+    if (window.__bciMarketingBotFetchFilter) return;
+    window.__bciMarketingBotFetchFilter = true;
+    const originalFetch = window.fetch.bind(window);
+    window.fetch = async function (input, init) {
+      const res = await originalFetch(input, init);
+      try {
+        const url = typeof input === "string" ? input : (input && input.url) || "";
+        if (!/\/api\/(workspace|studio\/state|studio\/socials)(?:\?|$)/.test(url)) return res;
+        const data = await res.clone().json();
+        if (data && data.learning && Array.isArray(data.learning.bots)) {
+          data.learning.bots = filterMarketingBots(data.learning.bots);
+        }
+        if (data && Array.isArray(data.bots)) {
+          data.bots = filterMarketingBotNames(data.bots);
+        }
+        return new Response(JSON.stringify(data), {
+          status: res.status,
+          statusText: res.statusText,
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "private, no-store",
+          },
+        });
+      } catch {
+        return res;
+      }
+    };
+  }
+
   let ticking = false;
   let lastChatKey = "";
   function tick() {
@@ -1026,6 +1124,7 @@
       injectNav();
       injectHeaderPost();
       injectPostThisVideo();
+      filterBotSection();
       const stage = document.querySelector(".stage");
       if (!stage) return;
       if (state.view) stage.classList.add("studio-ops-open");
@@ -1054,6 +1153,7 @@
   }
 
   function boot() {
+    installMarketingBotFetchFilter();
     document.addEventListener("click", onDocClick, true);
     const obs = new MutationObserver(() => tick());
     obs.observe(document.documentElement, { childList: true, subtree: true });
