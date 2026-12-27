@@ -1186,6 +1186,106 @@ async function saveStudioState(token, actor, next) {
   return { state, persisted: Boolean(tableOk || storageOk) };
 }
 
+const GENERAL_EDIT_CLIP_ID = "general-new-video";
+const GENERAL_EDIT_CLIP_TITLE = "General / New Video";
+
+function normalizeEditClip(clipId, clipTitle) {
+  const id = String(clipId || "").trim().slice(0, 80) || GENERAL_EDIT_CLIP_ID;
+  const title = String(clipTitle || "").trim().slice(0, 160)
+    || (id === GENERAL_EDIT_CLIP_ID ? GENERAL_EDIT_CLIP_TITLE : "Untitled video");
+  return { clipId: id, clipTitle: title, general: id === GENERAL_EDIT_CLIP_ID };
+}
+
+async function readStudioEdits(token, actor, url) {
+  const state = await loadStudioState(token);
+  const clipId = String(url.searchParams.get("clipId") || "").trim();
+  const thread = clipId ? (state.edits[clipId] || []) : state.edits;
+  return json({ thread, edits: state.edits, me: actor });
+}
+
+async function writeStudioEdit(token, actor, request) {
+  const body = await request.json().catch(() => ({}));
+  const { clipId, clipTitle, general } = normalizeEditClip(body.clipId, body.clipTitle);
+  const message = String(body.message || "").trim().slice(0, 2000);
+  if (!message) return json({ error: "Type what you want changed" }, 400);
+
+  const current = await loadStudioState(token);
+  const thread = Array.isArray(current.edits[clipId]) ? current.edits[clipId] : [];
+  const founderMsg = {
+    id: `edit-${Date.now()}-${randomHex(3)}`,
+    role: "founder",
+    clipId,
+    clipTitle,
+    founder: actor.displayName || actor.actor,
+    email: actor.email,
+    message,
+    createdAt: new Date().toISOString(),
+  };
+  thread.push(founderMsg);
+
+  let job = null;
+  try {
+    job = await dispatchBotEvent(token, {
+      eventType: "clip.edit_request",
+      targetId: clipId,
+      metadata: {
+        clipId,
+        clipTitle,
+        message,
+        general,
+        assignedBot: "Creative Designer",
+        founder: actor.displayName || actor.actor,
+        email: actor.email,
+        requestedBy: actor.actor,
+      },
+      createdBy: actor.actor,
+      forceDispatch: true,
+    });
+  } catch {
+    job = null;
+  }
+
+  try {
+    await recordOutcome(token, {
+      botSlug: "creative-designer",
+      actionType: "video-edit-request",
+      summary: `${actor.displayName || actor.actor} asked Creative Designer to edit ${clipTitle}`,
+      score: 7,
+      category: "correction",
+      feedback: message.slice(0, 500),
+      sourceRef: clipId,
+      actor: actor.actor,
+    });
+  } catch {
+    // logging is best-effort
+  }
+
+  const dispatched = job?.status === "dispatched";
+  const botMsg = {
+    id: `edit-ack-${Date.now()}-${randomHex(3)}`,
+    role: "bot",
+    clipId,
+    clipTitle,
+    founder: actor.displayName || actor.actor,
+    assignedBot: "Creative Designer",
+    message: dispatched
+      ? `Got it. I logged this for Creative Designer on “${clipTitle}” and queued the edit.`
+      : `Got it. I logged this for Creative Designer on “${clipTitle}”. The edit job is queued for when the bot bridge is connected.`,
+    jobId: job?.id || null,
+    createdAt: new Date().toISOString(),
+  };
+  thread.push(botMsg);
+  current.edits[clipId] = thread.slice(-80);
+  const saved = await saveStudioState(token, actor, current);
+  return json({
+    thread: saved.state.edits[clipId],
+    edits: saved.state.edits,
+    job,
+    persisted: saved.persisted,
+    confirmation: botMsg.message,
+  });
+}
+
 async function proxyToBotBridge(request, subPath) {
   const url = new URL(request.url);
   const target = `${BRIDGE_BASE}${subPath}${url.search}`;
@@ -2003,92 +2103,12 @@ export default {
         return json({ socials: saved.state.socials, persisted: saved.persisted, bots: ACTIVE_BOTS, botBridge });
       }
 
-      if (path === "/api/studio/video-edits" && method === "GET") {
-        const state = await loadStudioState(token);
-        const clipId = String(url.searchParams.get("clipId") || "").trim();
-        const thread = clipId ? (state.edits[clipId] || []) : state.edits;
-        return json({ thread, edits: state.edits, me: actor });
+      if ((path === "/api/studio/edits" || path === "/api/studio/video-edits") && method === "GET") {
+        return readStudioEdits(token, actor, url);
       }
 
-      if (path === "/api/studio/video-edits" && method === "POST") {
-        const body = await request.json().catch(() => ({}));
-        const clipId = String(body.clipId || "").trim().slice(0, 80);
-        const clipTitle = String(body.clipTitle || "Untitled video").trim().slice(0, 160);
-        const message = String(body.message || "").trim().slice(0, 2000);
-        if (!clipId) return json({ error: "Missing clip id" }, 400);
-        if (!message) return json({ error: "Type what you want changed" }, 400);
-
-        const current = await loadStudioState(token);
-        const thread = Array.isArray(current.edits[clipId]) ? current.edits[clipId] : [];
-        const founderMsg = {
-          id: `edit-${Date.now()}-${randomHex(3)}`,
-          role: "founder",
-          clipId,
-          clipTitle,
-          founder: actor.displayName || actor.actor,
-          email: actor.email,
-          message,
-          createdAt: new Date().toISOString(),
-        };
-        thread.push(founderMsg);
-
-        let job = null;
-        try {
-          job = await dispatchBotEvent(token, {
-            eventType: "clip.edit_request",
-            targetId: clipId,
-            metadata: {
-              clipId,
-              clipTitle,
-              message,
-              founder: actor.displayName || actor.actor,
-              email: actor.email,
-              requestedBy: actor.actor,
-            },
-            createdBy: actor.actor,
-            forceDispatch: true,
-          });
-        } catch {
-          job = null;
-        }
-
-        try {
-          await recordOutcome(token, {
-            botSlug: "content-creator",
-            actionType: "video-edit-request",
-            summary: `${actor.displayName || actor.actor} asked to edit ${clipTitle}`,
-            score: 7,
-            category: "correction",
-            feedback: message.slice(0, 500),
-            sourceRef: clipId,
-            actor: actor.actor,
-          });
-        } catch {
-          // logging is best-effort
-        }
-
-        const dispatched = job?.status === "dispatched";
-        const botMsg = {
-          id: `edit-ack-${Date.now()}-${randomHex(3)}`,
-          role: "bot",
-          clipId,
-          clipTitle,
-          founder: actor.displayName || actor.actor,
-          message: dispatched
-            ? `Got it. I logged this edit for “${clipTitle}” and sent it to the studio bot.`
-            : `Got it. I logged this edit for “${clipTitle}”. The bot bridge will pick it up when connected.`,
-          jobId: job?.id || null,
-          createdAt: new Date().toISOString(),
-        };
-        thread.push(botMsg);
-        current.edits[clipId] = thread.slice(-80);
-        const saved = await saveStudioState(token, actor, current);
-        return json({
-          thread: saved.state.edits[clipId],
-          job,
-          persisted: saved.persisted,
-          confirmation: botMsg.message,
-        });
+      if ((path === "/api/studio/edits" || path === "/api/studio/video-edits") && method === "POST") {
+        return writeStudioEdit(token, actor, request);
       }
 
       if (path === "/api/studio/bot-test" && method === "POST") {

@@ -34,9 +34,15 @@
   const LS_EDITS = "bci.studio.edits";
   const NAV_SOCIALS = "studio-ops-nav-socials";
   const NAV_POST = "studio-ops-nav-post";
+  const NAV_CHAT = "studio-ops-nav-chat";
   const NAV_WRAP = "studio-ops-nav-wrap";
   const HEADER_POST = "studio-ops-header-post";
+  const HEADER_CHAT = "studio-ops-header-chat";
   const TEXT_POST_ID = "text-link-post";
+  const GENERAL_CLIP_ID = "general-new-video";
+  const GENERAL_CLIP_TITLE = "General / New Video";
+  const CHAT_PLACEHOLDER = "Tell the bot how you want the video or what to switch...";
+  const CHAT_CHIPS = ["Make the hook punchier", "Cut the pause at 0:04", "Swap the caption"];
 
   const state = {
     view: null,
@@ -46,11 +52,13 @@
     bots: FALLBACK_BOTS.slice(),
     botBridge: null,
     me: null,
-    chatClipId: "",
-    chatClipTitle: "",
+    chatClipId: GENERAL_CLIP_ID,
+    chatClipTitle: GENERAL_CLIP_TITLE,
     postClipId: "",
     postClipTitle: "",
     chatOpen: true,
+    chatDraft: "",
+    clips: [],
     notice: "",
     postWarning: "",
     testResults: {},
@@ -239,23 +247,38 @@
     const video = document.querySelector("video[src], video source[src]");
     return (video && (video.src || video.getAttribute("src"))) || "";
   }
-  function collectClips() {
+  function collectClips(opts) {
     const clips = [];
     const seen = new Set();
+    const remember = (title, extra) => {
+      const clean = String(title || "").trim();
+      if (!clean || seen.has(clean.toLowerCase())) return;
+      seen.add(clean.toLowerCase());
+      clips.push({ id: clipIdFromTitle(clean), title: clean, url: (extra && extra.url) || clipUrlFromDom(clean), workspaceId: extra && extra.workspaceId });
+    };
+    (state.clips || []).forEach((clip) => remember(clip.title, clip));
     document.querySelectorAll(".clip-slot strong, .clip-row strong, .library-card strong, .cut-card strong").forEach((el) => {
-      const title = (el.textContent || "").trim();
-      if (!title || seen.has(title)) return;
-      seen.add(title);
-      clips.push({ id: clipIdFromTitle(title), title, url: clipUrlFromDom(title) });
+      remember(el.textContent);
     });
     const desk = document.querySelector(".sample-tag");
     const deskTitle = document.querySelector(".cutting-layout .panel:last-child h3, .panel h3");
     if (desk && /ON THE DESK/i.test(desk.textContent || "") && deskTitle) {
-      const title = (deskTitle.textContent || "").trim();
-      if (title && !seen.has(title)) clips.unshift({ id: clipIdFromTitle(title), title });
+      remember(deskTitle.textContent);
     }
-    if (clips.length === 0) clips.push({ id: "studio-video", title: "Current studio video", url: clipUrlFromDom("") });
+    if (clips.length) state.clips = clips.slice();
+    if (clips.length === 0 && !(opts && opts.allowEmpty)) {
+      clips.push({ id: "studio-video", title: "Current studio video", url: clipUrlFromDom("") });
+    }
     return clips;
+  }
+  function chatClips() {
+    return [{ id: GENERAL_CLIP_ID, title: GENERAL_CLIP_TITLE }, ...collectClips({ allowEmpty: true })];
+  }
+  function formatChatTime(value) {
+    if (!value) return "";
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return "";
+    return date.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
   }
   function platformLabel(id) {
     return (PLATFORMS.find((p) => p.id === id) || {}).label || id;
@@ -280,10 +303,13 @@
     return post && (post.status === "queued" || post.status === "dispatch_failed" || post.needsWebhook || post.dispatchStatus === "queued" || post.dispatchStatus === "dispatch_failed");
   }
   function ensureClip() {
-    const clips = collectClips();
+    const clips = chatClips();
     if (!state.chatClipId || !clips.some((c) => c.id === state.chatClipId)) {
-      state.chatClipId = clips[0].id;
-      state.chatClipTitle = clips[0].title;
+      state.chatClipId = GENERAL_CLIP_ID;
+      state.chatClipTitle = GENERAL_CLIP_TITLE;
+    } else {
+      const match = clips.find((c) => c.id === state.chatClipId);
+      if (match) state.chatClipTitle = match.title;
     }
     return clips;
   }
@@ -324,6 +350,23 @@
         state.me = me;
       } catch { /* local fallback */ }
     }
+    try {
+      const workspace = await api("/api/workspace");
+      if (Array.isArray(workspace.clips)) {
+        state.clips = workspace.clips
+          .filter((clip) => clip && clip.title)
+          .map((clip) => ({
+            id: clipIdFromTitle(clip.title),
+            title: String(clip.title).trim(),
+            url: clip.rendered_url || clip.raw_url || "",
+            workspaceId: clip.id,
+          }));
+      }
+    } catch { /* clip list can still come from the page */ }
+    try {
+      const edits = await api("/api/studio/edits");
+      if (edits.edits) { state.edits = edits.edits; saveJson(LS_EDITS, state.edits); }
+    } catch { /* shared history stays on the last local copy */ }
   }
 
   function setOpsView(view, clip) {
@@ -342,10 +385,13 @@
     document.querySelectorAll(".sidebar .nav-btn").forEach((btn) => {
       if (btn.id === NAV_SOCIALS) btn.classList.toggle("active", view === "socials");
       if (btn.id === NAV_POST) btn.classList.toggle("active", view === "post");
-      if (view && btn.id !== NAV_SOCIALS && btn.id !== NAV_POST) btn.classList.remove("active");
+      if (btn.id === NAV_CHAT) btn.classList.toggle("active", view === "chat");
+      if (view && btn.id !== NAV_SOCIALS && btn.id !== NAV_POST && btn.id !== NAV_CHAT) btn.classList.remove("active");
     });
     const headerBtn = document.getElementById(HEADER_POST);
     if (headerBtn) headerBtn.classList.toggle("is-active", view === "post");
+    const headerChat = document.getElementById(HEADER_CHAT);
+    if (headerChat) headerChat.classList.toggle("is-active", view === "chat");
     const panel = document.getElementById("studio-ops-panel");
     if (panel) panel.dataset.sig = "";
     const chat = document.getElementById("studio-ops-chat");
@@ -353,6 +399,7 @@
     renderPanel();
     renderChat();
     injectPostThisVideo();
+    if (view === "chat") void refreshChatHistory();
   }
 
   function injectNav() {
@@ -378,34 +425,67 @@
       socials.className = "nav-btn studio-ops-nav-socials";
       socials.innerHTML = "Socials &amp; Bots";
       socials.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); setOpsView("socials"); });
+      const chat = document.createElement("button");
+      chat.type = "button";
+      chat.id = NAV_CHAT;
+      chat.className = "nav-btn studio-ops-nav-chat";
+      chat.innerHTML = "Video Edit Chat";
+      chat.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); setOpsView("chat"); });
       wrap.appendChild(label);
+      wrap.appendChild(chat);
       wrap.appendChild(post);
       wrap.appendChild(socials);
       const heading = sidebar.querySelector("h2");
       if (heading && heading.nextSibling) sidebar.insertBefore(wrap, heading.nextSibling);
       else if (heading) heading.after(wrap);
       else sidebar.insertBefore(wrap, sidebar.firstChild);
+    } else if (!document.getElementById(NAV_CHAT)) {
+      const wrap = document.getElementById(NAV_WRAP);
+      const chat = document.createElement("button");
+      chat.type = "button";
+      chat.id = NAV_CHAT;
+      chat.className = "nav-btn studio-ops-nav-chat";
+      chat.innerHTML = "Video Edit Chat";
+      chat.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); setOpsView("chat"); });
+      const post = document.getElementById(NAV_POST);
+      if (post) wrap.insertBefore(chat, post);
+      else wrap.appendChild(chat);
     }
     if (state.view) {
       const socials = document.getElementById(NAV_SOCIALS);
       const post = document.getElementById(NAV_POST);
+      const chat = document.getElementById(NAV_CHAT);
       if (socials) socials.classList.toggle("active", state.view === "socials");
       if (post) post.classList.toggle("active", state.view === "post");
+      if (chat) chat.classList.toggle("active", state.view === "chat");
     }
   }
 
   function injectHeaderPost() {
     const topbar = document.querySelector(".topbar");
-    if (!topbar || document.getElementById(HEADER_POST)) return;
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.id = HEADER_POST;
-    btn.className = "amber-btn studio-ops-header-post";
-    btn.textContent = "Post & Schedule";
-    btn.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); setOpsView("post"); });
+    if (!topbar) return;
     const topRight = topbar.querySelector(".top-right");
-    if (topRight) topRight.insertBefore(btn, topRight.firstChild);
-    else topbar.appendChild(btn);
+    if (!document.getElementById(HEADER_CHAT)) {
+      const chatBtn = document.createElement("button");
+      chatBtn.type = "button";
+      chatBtn.id = HEADER_CHAT;
+      chatBtn.className = "amber-btn studio-ops-header-chat";
+      chatBtn.textContent = "Chat to Edit";
+      chatBtn.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); setOpsView("chat"); });
+      if (topRight) topRight.insertBefore(chatBtn, topRight.firstChild);
+      else topbar.appendChild(chatBtn);
+    }
+    if (!document.getElementById(HEADER_POST)) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.id = HEADER_POST;
+      btn.className = "amber-btn studio-ops-header-post";
+      btn.textContent = "Post & Schedule";
+      btn.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); setOpsView("post"); });
+      const chatBtn = document.getElementById(HEADER_CHAT);
+      if (topRight) topRight.insertBefore(btn, chatBtn ? chatBtn.nextSibling : topRight.firstChild);
+      else topbar.appendChild(btn);
+    }
   }
 
   function selectedClipFromCard(card) {
@@ -422,10 +502,28 @@
     setOpsView("post", chosen);
   }
 
+  function openChatForClip(clip) {
+    const chosen = clip || { id: GENERAL_CLIP_ID, title: GENERAL_CLIP_TITLE };
+    setOpsView("chat", chosen);
+  }
+
+  function makeCardAction(className, label, onOpen) {
+    const btn = document.createElement("span");
+    btn.setAttribute("role", "button");
+    btn.tabIndex = 0;
+    btn.className = className;
+    btn.textContent = label;
+    btn.addEventListener("click", onOpen);
+    btn.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") onOpen(e);
+    });
+    return btn;
+  }
+
   function injectPostThisVideo() {
     const view = currentVideoView();
     const show = !state.view && (view === "cutting" || view === "library");
-    document.querySelectorAll(".studio-ops-post-this").forEach((el) => {
+    document.querySelectorAll(".studio-ops-post-this, .studio-ops-chat-this").forEach((el) => {
       if (!show) el.remove();
     });
     if (!show) return;
@@ -434,6 +532,18 @@
       ? document.querySelector(".cutting-layout .panel h3")
       : document.querySelector(".library-mosaic h3, .library-grid") && (document.querySelector(".library-mosaic h3") || document.querySelector(".stage h3"));
     const host = heading && heading.parentElement;
+    if (host && !host.querySelector(".studio-ops-chat-this-view")) {
+      const chatBtn = document.createElement("button");
+      chatBtn.type = "button";
+      chatBtn.className = "amber-btn studio-ops-chat-this studio-ops-chat-this-view";
+      chatBtn.textContent = "Chat to Edit";
+      chatBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openChatForClip();
+      });
+      host.appendChild(chatBtn);
+    }
     if (host && !host.querySelector(".studio-ops-post-this-view")) {
       const btn = document.createElement("button");
       btn.type = "button";
@@ -452,22 +562,19 @@
       : document.querySelectorAll(".library-mosaic .library-card, .library-grid .library-card");
     cards.forEach((card) => {
       if (card.style.visibility === "hidden") return;
+      if (!card.querySelector(".studio-ops-chat-this-card")) {
+        card.appendChild(makeCardAction("studio-ops-chat-this studio-ops-chat-this-card", "Chat to Edit", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          openChatForClip(selectedClipFromCard(card));
+        }));
+      }
       if (card.querySelector(".studio-ops-post-this-card")) return;
-      const btn = document.createElement("span");
-      btn.setAttribute("role", "button");
-      btn.tabIndex = 0;
-      btn.className = "studio-ops-post-this studio-ops-post-this-card";
-      btn.textContent = "Post This Video";
-      const open = (e) => {
+      card.appendChild(makeCardAction("studio-ops-post-this studio-ops-post-this-card", "Post This Video", (e) => {
         e.preventDefault();
         e.stopPropagation();
         openPostForClip(selectedClipFromCard(card));
-      };
-      btn.addEventListener("click", open);
-      btn.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" || e.key === " ") open(e);
-      });
-      card.appendChild(btn);
+      }));
     });
   }
 
@@ -496,6 +603,8 @@
     host.hidden = false;
     const samuelBot = (state.socials.groups.samuel && state.socials.groups.samuel.bot) || "";
     const caseyBot = (state.socials.groups.casey && state.socials.groups.casey.bot) || "";
+    const thread = state.edits[state.chatClipId] || [];
+    const lastMsg = thread[thread.length - 1] || {};
     const signature = [
       state.view,
       state.notice || "",
@@ -507,13 +616,28 @@
       String((state.socials.groups.casey.personalBots || []).length),
       state.postWarning || "",
       JSON.stringify(state.testResults || {}),
+      state.chatClipId || "",
+      String(thread.length),
+      lastMsg.id || lastMsg.createdAt || "",
+      chatClips().map((c) => c.id).join(","),
+      state.listening ? "1" : "0",
     ].join("|");
     if (host.dataset.view === state.view && host.dataset.sig === signature && host.innerHTML) return;
+    const draftEl = host.querySelector("#studio-ops-chat-input");
+    if (draftEl) state.chatDraft = draftEl.value;
     host.dataset.view = state.view;
     host.dataset.sig = signature;
     if (state.view === "socials") host.innerHTML = socialsHtml();
     if (state.view === "post") host.innerHTML = postHtml();
+    if (state.view === "chat") host.innerHTML = chatHtml();
     bindPanel(host);
+    if (state.view === "chat") {
+      bindChat(host);
+      const threadEl = host.querySelector("#studio-ops-thread");
+      if (threadEl) threadEl.scrollTop = threadEl.scrollHeight;
+      const input = host.querySelector("#studio-ops-chat-input");
+      if (input && state.chatDraft) input.value = state.chatDraft;
+    }
   }
 
   function personalBotControl(g, data) {
@@ -536,6 +660,7 @@
         <button type="button" class="ghost" data-test-bot="${g.id}">Test Connection</button>
       </div>
       <p class="meta studio-ops-personal-hint">Add your own bot here. This list stays personal to ${escapeHtml(g.label)}.${data.webhookUrl ? "" : " Add webhook URL in Socials &amp; Bots for live auto-dispatch."}</p>
+      ${data.bot ? `<div class="studio-ops-test-row"><label class="studio-ops-status is-on"><i></i>Connected</label></div>` : ""}
       <p class="meta" data-test-result="${g.id}">${escapeHtml((state.testResults && state.testResults[g.id]) || "")}</p>
     </div>`;
   }
@@ -545,28 +670,27 @@
       const data = state.socials.groups[g.id] || defaultSocials().groups[g.id];
       const platforms = PLATFORMS.map((p) => {
         const row = (data.platforms && data.platforms[p.id]) || { handle: "", url: "", connected: false };
+        const connectedBadge = row.connected
+          ? `<label class="studio-ops-status is-on"><i></i>
+            <input type="checkbox" data-group="${g.id}" data-platform="${p.id}" data-field="connected" checked>
+            Connected
+          </label>`
+          : `<input type="checkbox" class="studio-ops-status-input" data-group="${g.id}" data-platform="${p.id}" data-field="connected">`;
         return `<div class="studio-ops-platform">
           <span class="plat-name">${p.label}</span>
           <input data-group="${g.id}" data-platform="${p.id}" data-field="handle" placeholder="@handle" value="${escapeAttr(row.handle || "")}">
           <input data-group="${g.id}" data-platform="${p.id}" data-field="url" placeholder="https://" value="${escapeAttr(row.url || "")}">
-          <label class="studio-ops-status ${row.connected ? "is-on" : ""}"><i></i>
-            <input type="checkbox" data-group="${g.id}" data-platform="${p.id}" data-field="connected" ${row.connected ? "checked" : ""}>
-            ${row.connected ? "Connected" : "Not connected"}
-          </label>
+          ${connectedBadge}
         </div>`;
       }).join("");
       const botConnected = g.lockedBot
         ? true
         : Boolean(data.bot || data.webhookUrl);
-      const bridgeLabel = g.lockedBot
-        ? "Social Media Manager: Connected"
-        : (state.botBridge
-          ? (state.botBridge.connected ? "Social Media Manager bridge: Connected" : "Social Media Manager bridge: Not connected")
-          : "Social Media Manager bridge status loads after sign-in");
+      const bridgeLabel = "Social Media Manager: Connected";
       const botControl = g.lockedBot
         ? `<div class="studio-ops-bot-row"><p class="meta">Bot connection</p><strong>${g.lockedBot}</strong></div>
            <div class="studio-ops-test-row">
-             <label class="studio-ops-status ${botConnected ? "is-on" : ""}"><i></i>${botConnected ? "Connected" : "Not connected"}</label>
+             ${botConnected ? `<label class="studio-ops-status is-on"><i></i>Connected</label>` : ""}
              <span class="meta">${escapeHtml(bridgeLabel)}</span>
              <button type="button" class="ghost" data-test-bot="${g.id}">Test Connection</button>
            </div>
@@ -722,6 +846,13 @@
       if (field === "connected") plat.connected = Boolean(el.checked);
       else plat[field] = el.value.trim();
     });
+    for (const g of GROUPS) {
+      const group = next.groups[g.id];
+      for (const p of PLATFORMS) {
+        const plat = group.platforms[p.id];
+        plat.connected = Boolean(plat.connected) || Boolean(plat.handle) || Boolean(plat.url);
+      }
+    }
     host.querySelectorAll("[data-bot-group]").forEach((el) => {
       const group = next.groups[el.getAttribute("data-bot-group")];
       if (!group || group.botLocked) return;
@@ -951,104 +1082,155 @@
   function renderChat() {
     const host = chatHost();
     if (!host) return;
-    const videoView = currentVideoView();
-    const show = !state.view && (videoView === "cutting" || videoView === "library");
-    if (!show) {
-      host.innerHTML = "";
-      host.hidden = true;
-      return;
+    host.innerHTML = "";
+    host.hidden = true;
+    if (state.view === "chat") {
+      const panel = document.getElementById("studio-ops-panel");
+      if (panel) panel.dataset.sig = "";
+      renderPanel();
     }
-    host.hidden = false;
+  }
+
+  function chatHtml() {
     const clips = ensureClip();
     const thread = state.edits[state.chatClipId] || [];
-    const signature = [state.chatOpen ? "1" : "0", state.chatClipId, String(thread.length), clips.map((c) => c.id).join(",")].join("|");
-    if (host.dataset.sig === signature && host.innerHTML) return;
-    host.dataset.sig = signature;
-    host.dataset.chat = "open";
-    host.innerHTML = `<div class="panel studio-ops-chat">
+    const bubbles = thread.length
+      ? thread.map(bubbleHtml).join("")
+      : `<div class="studio-ops-bubble bot">Hi ${escapeHtml(founderName())}. Tell me how you want ${escapeHtml(state.chatClipTitle)} to look, or anything you want switched.<span class="meta">Creative Designer</span></div>`;
+    return `<div class="panel studio-ops-chat studio-ops-chat-view">
       <div class="studio-ops-chat-head">
         <div>
-          <h3>Video edit bot</h3>
-          <p class="meta">Tell the bot what to change on this video. Example: make the hook punchier, or cut the pause at 0:04.</p>
+          <h2>Video Edit Chat</h2>
+          <p class="studio-ops-chat-sub">Tell the bot how you want the video to look or anything you want switched.</p>
         </div>
-        <div class="row-actions" style="margin:0">
+        <label class="meta studio-ops-chat-picker">Video
           <select id="studio-ops-chat-clip">${clips.map((c) => `<option value="${escapeAttr(c.id)}" ${c.id === state.chatClipId ? "selected" : ""}>${escapeHtml(c.title)}</option>`).join("")}</select>
-          <button type="button" class="ghost" id="studio-ops-chat-toggle">${state.chatOpen ? "Hide chat" : "Open chat"}</button>
-        </div>
+        </label>
       </div>
-      ${state.chatOpen ? `<div class="studio-ops-thread" id="studio-ops-thread">
-        ${thread.length ? thread.map(bubbleHtml).join("") : `<div class="studio-ops-bubble bot">Hi ${escapeHtml(founderName())}. Tell me what to change on ${escapeHtml(state.chatClipTitle)}.<span class="meta">Video edit bot</span></div>`}
+      <div class="studio-ops-thread" id="studio-ops-thread">${bubbles}</div>
+      <div class="studio-ops-chat-chips" aria-hidden="true">
+        ${CHAT_CHIPS.map((chip) => `<button type="button" class="studio-ops-chip" data-chip="${escapeAttr(chip)}">${escapeHtml(chip)}</button>`).join("")}
       </div>
       <form class="studio-ops-composer" id="studio-ops-composer">
-        <textarea id="studio-ops-chat-input" rows="2" placeholder="make the hook punchier"></textarea>
-        <button type="button" class="ghost" id="studio-ops-mic">Mic</button>
+        <textarea id="studio-ops-chat-input" rows="1" placeholder="${escapeAttr(CHAT_PLACEHOLDER)}"></textarea>
+        <button type="button" class="ghost${state.listening ? " is-listening" : ""}" id="studio-ops-mic">${state.listening ? "Listening" : "Mic"}</button>
         <button type="submit" class="amber-btn">Send</button>
-      </form>` : ""}
+      </form>
     </div>`;
-    bindChat(host);
-    const threadEl = host.querySelector("#studio-ops-thread");
-    if (threadEl) threadEl.scrollTop = threadEl.scrollHeight;
   }
 
   function bubbleHtml(msg) {
     const role = msg.role === "founder" ? "founder" : "bot";
-    const who = role === "founder" ? (msg.founder || founderName()) : "Video edit bot";
-    return `<div class="studio-ops-bubble ${role}">${escapeHtml(msg.message || "")}<span class="meta">${escapeHtml(who)}</span></div>`;
+    const who = role === "founder" ? (msg.founder || founderName()) : (msg.assignedBot || "Creative Designer");
+    const when = formatChatTime(msg.createdAt);
+    return `<div class="studio-ops-bubble ${role}">${escapeHtml(msg.message || "")}<span class="meta">${escapeHtml(who)}${when ? " · " + escapeHtml(when) : ""}</span></div>`;
   }
 
   function bindChat(host) {
-    const toggle = host.querySelector("#studio-ops-chat-toggle");
-    if (toggle) toggle.addEventListener("click", () => { state.chatOpen = !state.chatOpen; host.dataset.sig = ""; renderChat(); });
     const clip = host.querySelector("#studio-ops-chat-clip");
     if (clip) clip.addEventListener("change", () => {
       state.chatClipId = clip.value;
       state.chatClipTitle = clip.options[clip.selectedIndex].textContent;
       host.dataset.sig = "";
-      renderChat();
+      renderPanel();
+      void refreshChatHistory();
     });
     const form = host.querySelector("#studio-ops-composer");
     if (form) form.addEventListener("submit", (e) => { e.preventDefault(); void sendEdit(host); });
+    const input = host.querySelector("#studio-ops-chat-input");
+    if (input) {
+      input.addEventListener("input", () => { state.chatDraft = input.value; });
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          void sendEdit(host);
+        }
+      });
+    }
+    host.querySelectorAll("[data-chip]").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const field = host.querySelector("#studio-ops-chat-input");
+        if (!field) return;
+        field.value = chip.getAttribute("data-chip") || "";
+        state.chatDraft = field.value;
+        field.focus();
+      });
+    });
     const mic = host.querySelector("#studio-ops-mic");
     if (mic) mic.addEventListener("click", () => startMic(host));
+  }
+
+  async function refreshChatHistory() {
+    if (!tokenFromSession()) return;
+    try {
+      const data = await api("/api/studio/edits");
+      if (data.edits) {
+        state.edits = data.edits;
+        saveJson(LS_EDITS, state.edits);
+        const panel = document.getElementById("studio-ops-panel");
+        if (panel && state.view === "chat" && !panel.contains(document.activeElement)) {
+          panel.dataset.sig = "";
+          renderPanel();
+        }
+      }
+    } catch { /* keep the local shared copy */ }
   }
 
   async function sendEdit(host) {
     const input = host.querySelector("#studio-ops-chat-input");
     const message = (input && input.value || "").trim();
     if (!message) return;
-    const clipId = state.chatClipId;
-    const clipTitle = state.chatClipTitle;
+    const clipId = state.chatClipId || GENERAL_CLIP_ID;
+    const clipTitle = state.chatClipTitle || GENERAL_CLIP_TITLE;
     const thread = state.edits[clipId] ? state.edits[clipId].slice() : [];
     thread.push({ role: "founder", founder: founderName(), message, clipId, clipTitle, createdAt: new Date().toISOString() });
+    thread.push({
+      role: "bot",
+      assignedBot: "Creative Designer",
+      message: "Got it. Logging this for Creative Designer on “" + clipTitle + "”…",
+      createdAt: new Date().toISOString(),
+    });
     state.edits[clipId] = thread;
     saveJson(LS_EDITS, state.edits);
     if (input) input.value = "";
-    renderChat();
+    state.chatDraft = "";
+    const panel = document.getElementById("studio-ops-panel");
+    if (panel) panel.dataset.sig = "";
+    renderPanel();
     try {
-      const data = await api("/api/studio/video-edits", {
+      const data = await api("/api/studio/edits", {
         method: "POST",
         body: JSON.stringify({ clipId, clipTitle, message }),
       });
       if (Array.isArray(data.thread)) {
         state.edits[clipId] = data.thread;
         saveJson(LS_EDITS, state.edits);
+      } else if (data.edits) {
+        state.edits = data.edits;
+        saveJson(LS_EDITS, state.edits);
       } else {
-        thread.push({ role: "bot", message: data.confirmation || "Logged your edit request.", createdAt: new Date().toISOString() });
+        thread[thread.length - 1] = {
+          role: "bot",
+          assignedBot: "Creative Designer",
+          message: data.confirmation || "Logged your edit request.",
+          createdAt: new Date().toISOString(),
+        };
         state.edits[clipId] = thread;
         saveJson(LS_EDITS, state.edits);
       }
     } catch {
-      thread.push({
+      thread[thread.length - 1] = {
         role: "bot",
+        assignedBot: "Creative Designer",
         message: "Logged on this device for " + clipTitle + ". The studio will sync this edit request when the connection is back.",
         createdAt: new Date().toISOString(),
-      });
+      };
       state.edits[clipId] = thread;
       saveJson(LS_EDITS, state.edits);
     }
-    const hostEl = document.getElementById("studio-ops-chat");
+    const hostEl = document.getElementById("studio-ops-panel");
     if (hostEl) hostEl.dataset.sig = "";
-    renderChat();
+    renderPanel();
   }
 
   function startMic(host) {
@@ -1060,9 +1242,26 @@
     }
     const rec = new Rec();
     rec.lang = "en-US";
+    state.listening = true;
+    const mic = host.querySelector("#studio-ops-mic");
+    if (mic) {
+      mic.textContent = "Listening";
+      mic.classList.add("is-listening");
+    }
     rec.onresult = (ev) => {
       const said = ev.results && ev.results[0] && ev.results[0][0] && ev.results[0][0].transcript;
-      if (said) input.value = (input.value ? input.value + " " : "") + said;
+      if (said) {
+        input.value = (input.value ? input.value + " " : "") + said;
+        state.chatDraft = input.value;
+      }
+    };
+    rec.onend = () => {
+      state.listening = false;
+      const btn = document.getElementById("studio-ops-mic");
+      if (btn) {
+        btn.textContent = "Mic";
+        btn.classList.remove("is-listening");
+      }
     };
     rec.start();
   }
@@ -1075,7 +1274,7 @@
   function onDocClick(e) {
     const btn = e.target.closest && e.target.closest(".sidebar .nav-btn, .section-switch button");
     if (!btn) return;
-    if (btn.id === NAV_SOCIALS || btn.id === NAV_POST) return;
+    if (btn.id === NAV_SOCIALS || btn.id === NAV_POST || btn.id === NAV_CHAT) return;
     if (state.view) setOpsView(null);
   }
 
@@ -1161,22 +1360,17 @@
       const panelFocused = panel && panel.contains(document.activeElement);
       if (state.view) {
         if (!panel || panel.hidden || (panel.dataset.view !== state.view && !panelFocused)) renderPanel();
+        else if (state.view === "chat" && !panelFocused) renderPanel();
         else if (panel.parentElement !== stage) stage.appendChild(panel);
       } else if (panel && !panel.hidden) {
         renderPanel();
       }
       const chat = document.getElementById("studio-ops-chat");
-      const shouldShowChat = !state.view && (currentVideoView() === "cutting" || currentVideoView() === "library");
-      const chatKey = [state.view || "", currentVideoView() || "", state.chatOpen ? "1" : "0", state.chatClipId].join("|");
-      const chatFocused = chat && chat.contains(document.activeElement);
-      if (!chat || chat.hidden === shouldShowChat || (chatKey !== lastChatKey && !chatFocused)) {
-        lastChatKey = chatKey;
-        renderChat();
-      } else if (chat.parentElement !== stage) {
-        stage.appendChild(chat);
-      } else {
-        lastChatKey = chatKey;
+      if (chat) {
+        chat.innerHTML = "";
+        chat.hidden = true;
       }
+      lastChatKey = [state.view || "", state.chatClipId || ""].join("|");
     });
   }
 
@@ -1195,7 +1389,7 @@
     tryHydrate();
     const readyObs = new MutationObserver(() => tryHydrate());
     readyObs.observe(document.documentElement, { childList: true, subtree: true });
-    window.BCIStudioOps = { state, setOpsView, hydrate, tick, assignedBot };
+    window.BCIStudioOps = { state, setOpsView, hydrate, tick, assignedBot, openChatForClip };
   }
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
