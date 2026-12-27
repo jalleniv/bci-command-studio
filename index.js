@@ -669,6 +669,250 @@ function assignedBotForGroup(socials, groupId) {
   return String(group.bot || "").trim() || "Not set — add personal bot";
 }
 
+function isPrivateHostname(hostname) {
+  const host = String(hostname || "").toLowerCase().replace(/\.$/, "").replace(/^\[|\]$/g, "");
+  if (!host) return true;
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) return true;
+  if (host === "0.0.0.0" || host === "::1" || host === "::") return true;
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    if ([a, b, Number(ipv4[3]), Number(ipv4[4])].some((n) => n > 255)) return true;
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  if (host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80")) return true;
+  return false;
+}
+
+function validatePublicHttpsUrl(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return { ok: false, error: "Webhook URL is missing" };
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "Invalid webhook URL" };
+  }
+  if (parsed.protocol !== "https:") return { ok: false, error: "Webhook URL must start with https://" };
+  if (parsed.username || parsed.password) return { ok: false, error: "Webhook URL must not include credentials" };
+  if (isPrivateHostname(parsed.hostname)) {
+    return { ok: false, error: "Webhook URL cannot target localhost or a private address" };
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
+function targetsForPlatforms(socials, groupId, platforms) {
+  const group = socials?.groups?.[groupId] || {};
+  return platforms.map((platform) => {
+    const row = (group.platforms && group.platforms[platform]) || {};
+    return {
+      platform,
+      handle: String(row.handle || "").trim(),
+      url: String(row.url || "").trim(),
+      connected: Boolean(row.connected),
+    };
+  });
+}
+
+function missingSocialTargets(targets) {
+  return (targets || []).filter((t) => !t.handle && !t.url);
+}
+
+function personalWebhookForGroup(socials, groupId) {
+  const group = socials?.groups?.[groupId] || {};
+  const selected = Array.isArray(group.personalBots)
+    ? group.personalBots.find((b) => b.name === group.bot)
+    : null;
+  return String((selected && selected.webhookUrl) || group.webhookUrl || "").trim();
+}
+
+function honestPostStatus(post) {
+  const bot = post.assignedBot || post.botName || "bot";
+  if (post.status === "dispatch_failed") return `Dispatch failed: ${post.dispatchError || "unknown error"}`;
+  if (post.status === "dispatched") return `Dispatched to ${bot}`;
+  if (post.status === "scheduled") {
+    return post.dispatchStatus === "dispatched"
+      ? `Scheduled · Dispatched to ${bot}`
+      : post.dispatchStatus === "dispatch_failed"
+        ? `Scheduled · Dispatch failed: ${post.dispatchError || "unknown error"}`
+        : "Scheduled";
+  }
+  if (post.status === "queued") {
+    return post.needsWebhook
+      ? "Queued (no webhook yet)"
+      : "Queued";
+  }
+  return String(post.status || "queued");
+}
+
+async function postJsonWebhook(url, payload) {
+  const checked = validatePublicHttpsUrl(url);
+  if (!checked.ok) return { ok: false, status: 0, error: checked.error };
+  try {
+    const res = await fetch(checked.url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (res.ok) return { ok: true, status: res.status, error: null };
+    return { ok: false, status: res.status, error: `Webhook returned HTTP ${res.status}` };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, status: 0, error: msg.slice(0, 240) };
+  }
+}
+
+async function resolveClipMeta(token, clipId, clipTitle, clipUrl) {
+  const meta = {
+    id: clipId || null,
+    title: clipTitle || "Studio video",
+    url: String(clipUrl || "").trim() || null,
+  };
+  try {
+    let rows = [];
+    if (clipId && clipId !== "text-link-post" && clipId !== "studio-video") {
+      rows = await sbRest(token, `/command_clips?id=eq.${encodeURIComponent(clipId)}&limit=1`);
+    }
+    if ((!Array.isArray(rows) || !rows[0]) && clipTitle && clipTitle !== "Text / link post") {
+      rows = await sbRest(token, `/command_clips?title=eq.${encodeURIComponent(clipTitle)}&limit=1`);
+    }
+    const clip = Array.isArray(rows) ? rows[0] : null;
+    if (clip) {
+      meta.id = clip.id || meta.id;
+      meta.title = clip.title || meta.title;
+      const path = clip.render_path || clip.storage_path;
+      if (path) {
+        const signed = await signStorageUrls(token, [path], 3600);
+        meta.url = signed.get(path) || meta.url;
+      }
+    }
+  } catch {
+    // clip lookup is best-effort; keep the founder-selected title/url
+  }
+  return meta;
+}
+
+function buildPublishPayload(post) {
+  return {
+    event: post.mode === "schedule" ? "social.schedule" : "social.publish",
+    postId: post.id,
+    mode: post.mode,
+    scheduledAt: post.scheduledAt || post.scheduledFor || null,
+    accountGroup: post.accountGroup,
+    accountLabel: post.accountLabel,
+    targets: post.targets || [],
+    clip: post.clip || { id: post.clipId, title: post.clipTitle, url: post.clipUrl || null },
+    caption: post.caption || "",
+    hashtags: post.hashtags || "",
+    requestedBy: post.requestedBy || post.requested_by || "",
+    assignedBot: post.assignedBot || post.botName || "",
+    timestamp: new Date().toISOString(),
+  };
+}
+
+async function dispatchPublishJob(token, env, socials, post) {
+  const payload = buildPublishPayload(post);
+  const now = new Date().toISOString();
+  const groupId = post.accountGroup;
+  const assignedBot = post.assignedBot || assignedBotForGroup(socials, groupId);
+
+  if (groupId === "bci" || groupId === "joe") {
+    let job = null;
+    try {
+      job = await dispatchBotEvent(token, {
+        eventType: post.mode === "schedule" ? "social.schedule" : "social.post",
+        targetId: post.id,
+        metadata: { ...payload, autoPost: false },
+        createdBy: post.requestedBy || post.requested_by,
+        forceDispatch: true,
+      });
+    } catch (err) {
+      job = { status: "failed", error: err instanceof Error ? err.message : String(err) };
+    }
+
+    const extraUrl = String(env?.SOCIAL_MEDIA_MANAGER_WEBHOOK_URL || "").trim();
+    let extra = null;
+    if (extraUrl) extra = await postJsonWebhook(extraUrl, payload);
+
+    const bridgeOk = job?.status === "dispatched";
+    const extraOk = Boolean(extra?.ok);
+    if (bridgeOk || extraOk) {
+      return {
+        job,
+        status: post.mode === "schedule" ? "scheduled" : "dispatched",
+        dispatchStatus: "dispatched",
+        dispatchedAt: now,
+        dispatchError: null,
+        needsWebhook: false,
+        statusLabel: post.mode === "schedule" ? `Scheduled · Dispatched to ${assignedBot}` : `Dispatched to ${assignedBot}`,
+      };
+    }
+    if (job?.status === "failed" || extra?.ok === false) {
+      const reason = extra?.error || job?.error || "Social Media Manager bridge did not accept the job";
+      return {
+        job,
+        status: "dispatch_failed",
+        dispatchStatus: "dispatch_failed",
+        dispatchedAt: null,
+        dispatchError: reason,
+        needsWebhook: false,
+        statusLabel: `Dispatch failed: ${reason}`,
+      };
+    }
+    return {
+      job,
+      status: post.mode === "schedule" ? "scheduled" : "queued",
+      dispatchStatus: "queued",
+      dispatchedAt: null,
+      dispatchError: null,
+      needsWebhook: false,
+      statusLabel: post.mode === "schedule" ? "Scheduled" : "Queued",
+    };
+  }
+
+  const webhookUrl = personalWebhookForGroup(socials, groupId);
+  if (!webhookUrl) {
+    return {
+      job: null,
+      status: post.mode === "schedule" ? "scheduled" : "queued",
+      dispatchStatus: "queued",
+      dispatchedAt: null,
+      dispatchError: null,
+      needsWebhook: true,
+      statusLabel: "Queued (no webhook yet)",
+      hint: "Add webhook URL in Socials & Bots for live auto-dispatch",
+    };
+  }
+
+  const result = await postJsonWebhook(webhookUrl, payload);
+  if (result.ok) {
+    return {
+      job: null,
+      status: post.mode === "schedule" ? "scheduled" : "dispatched",
+      dispatchStatus: "dispatched",
+      dispatchedAt: now,
+      dispatchError: null,
+      needsWebhook: false,
+      statusLabel: post.mode === "schedule" ? `Scheduled · Dispatched to ${assignedBot}` : `Dispatched to ${assignedBot}`,
+    };
+  }
+  return {
+    job: null,
+    status: "dispatch_failed",
+    dispatchStatus: "dispatch_failed",
+    dispatchedAt: null,
+    dispatchError: result.error || "Webhook dispatch failed",
+    needsWebhook: false,
+    statusLabel: `Dispatch failed: ${result.error || "Webhook dispatch failed"}`,
+  };
+}
+
 function mergeStudioState(raw) {
   const base = defaultStudioState();
   if (!raw || typeof raw !== "object") return base;
@@ -1542,11 +1786,18 @@ export default {
       // Studio socials, video-edit chat, and post/schedule helpers (additive)
       if (path === "/api/studio/state" && method === "GET") {
         const state = await loadStudioState(token);
+        let botBridge = null;
+        try {
+          botBridge = sanitizeBotConfig(await ensureBotConnection(token));
+        } catch {
+          botBridge = null;
+        }
         return json({
           ...state,
           bots: ACTIVE_BOTS,
           groups: STUDIO_GROUP_LABELS,
           platforms: STUDIO_PLATFORMS,
+          botBridge,
           me: actor,
         });
       }
@@ -1652,6 +1903,71 @@ export default {
         });
       }
 
+      if (path === "/api/studio/bot-test" && method === "POST") {
+        const body = await request.json().catch(() => ({}));
+        const groupId = String(body.accountGroup || body.groupId || "").trim();
+        if (!STUDIO_GROUPS.includes(groupId)) return json({ error: "Choose an account group" }, 400);
+        const current = await loadStudioState(token);
+
+        if (groupId === "bci" || groupId === "joe") {
+          let bridge = null;
+          try {
+            bridge = sanitizeBotConfig(await ensureBotConnection(token));
+          } catch {
+            bridge = null;
+          }
+          const extraUrl = String(env?.SOCIAL_MEDIA_MANAGER_WEBHOOK_URL || "").trim();
+          let extra = null;
+          if (extraUrl) {
+            extra = await postJsonWebhook(extraUrl, {
+              event: "studio.connection_test",
+              accountGroup: groupId,
+              assignedBot: "Social Media Manager",
+              requestedBy: actor.displayName || actor.actor,
+              timestamp: new Date().toISOString(),
+            });
+          }
+          const connected = Boolean(bridge?.connected) || Boolean(extra?.ok);
+          return json({
+            ok: connected,
+            accountGroup: groupId,
+            assignedBot: "Social Media Manager",
+            botBridge: bridge,
+            extraWebhook: extraUrl ? { configured: true, ok: Boolean(extra?.ok), error: extra?.error || null } : { configured: false },
+            statusLabel: connected
+              ? "Social Media Manager bridge is connected"
+              : "Social Media Manager bridge is not connected yet",
+          });
+        }
+
+        const typed = String(body.webhookUrl || "").trim();
+        const webhookUrl = typed || personalWebhookForGroup(current.socials, groupId);
+        if (!webhookUrl) {
+          return json({
+            ok: false,
+            accountGroup: groupId,
+            assignedBot: assignedBotForGroup(current.socials, groupId),
+            statusLabel: "Add webhook URL in Socials & Bots for live auto-dispatch",
+          });
+        }
+        const result = await postJsonWebhook(webhookUrl, {
+          event: "studio.connection_test",
+          accountGroup: groupId,
+          assignedBot: assignedBotForGroup(current.socials, groupId),
+          requestedBy: actor.displayName || actor.actor,
+          timestamp: new Date().toISOString(),
+        });
+        return json({
+          ok: result.ok,
+          accountGroup: groupId,
+          assignedBot: assignedBotForGroup(current.socials, groupId),
+          statusLabel: result.ok
+            ? `Connected to ${assignedBotForGroup(current.socials, groupId)}`
+            : `Dispatch failed: ${result.error}`,
+          error: result.ok ? null : result.error,
+        });
+      }
+
       if (path === "/api/studio/posts" && method === "GET") {
         const state = await loadStudioState(token);
         return json({ posts: state.posts, socials: state.socials, me: actor });
@@ -1660,6 +1976,49 @@ export default {
       if (path === "/api/studio/posts" && method === "POST") {
         const body = await request.json().catch(() => ({}));
         const action = String(body.action || "").trim();
+        const current = await loadStudioState(token);
+
+        if (action === "retry") {
+          const postId = String(body.postId || "").trim();
+          const existing = (current.posts || []).find((p) => p.id === postId);
+          if (!existing) return json({ error: "Post not found" }, 404);
+          const retryPost = {
+            ...existing,
+            targets: targetsForPlatforms(current.socials, existing.accountGroup, existing.platforms || []),
+            assignedBot: assignedBotForGroup(current.socials, existing.accountGroup),
+            botName: assignedBotForGroup(current.socials, existing.accountGroup),
+            clip: existing.clip || { id: existing.clipId, title: existing.clipTitle, url: existing.clipUrl || null },
+            mode: existing.mode || (existing.action === "schedule" ? "schedule" : "now"),
+            scheduledAt: existing.scheduledAt || existing.scheduledFor || null,
+            requestedBy: existing.requestedBy || existing.requested_by,
+          };
+          const missing = missingSocialTargets(retryPost.targets);
+          if (missing.length) {
+            return json({
+              error: "Fill in the selected social accounts in Socials & Bots before dispatching.",
+              missingPlatforms: missing.map((t) => t.platform),
+              openSocials: true,
+            }, 400);
+          }
+          const dispatched = await dispatchPublishJob(token, env, current.socials, retryPost);
+          Object.assign(existing, {
+            status: dispatched.status,
+            statusLabel: dispatched.statusLabel,
+            dispatchStatus: dispatched.dispatchStatus,
+            dispatchedAt: dispatched.dispatchedAt,
+            dispatchError: dispatched.dispatchError,
+            needsWebhook: dispatched.needsWebhook,
+            hint: dispatched.hint || null,
+            targets: retryPost.targets,
+            assignedBot: retryPost.assignedBot,
+            botName: retryPost.botName,
+            jobId: dispatched.job?.id || existing.jobId || null,
+            retriedAt: new Date().toISOString(),
+          });
+          const saved = await saveStudioState(token, actor, current);
+          return json({ post: existing, posts: saved.state.posts, persisted: saved.persisted });
+        }
+
         if (action !== "post_now" && action !== "schedule") {
           return json({ error: "Choose Post Now or Schedule" }, 400);
         }
@@ -1673,50 +2032,66 @@ export default {
         const hashtags = String(body.hashtags || "").trim().slice(0, 500);
         const clipId = String(body.clipId || "").trim().slice(0, 80);
         const clipTitle = String(body.clipTitle || "Studio video").trim().slice(0, 160);
+        const clipUrl = String(body.clipUrl || "").trim().slice(0, 1000);
         let scheduledFor = null;
         if (action === "schedule") {
-          const raw = String(body.scheduledFor || "").trim();
+          const raw = String(body.scheduledFor || body.scheduledAt || "").trim();
           const when = raw ? new Date(raw) : null;
           if (!when || Number.isNaN(when.getTime())) return json({ error: "Pick a schedule date and time" }, 400);
           scheduledFor = when.toISOString();
         }
 
-        const current = await loadStudioState(token);
-        const botName = assignedBotForGroup(current.socials, groupId);
+        const targets = targetsForPlatforms(current.socials, groupId, platforms);
+        const missing = missingSocialTargets(targets);
+        if (!targets.some((t) => t.handle || t.url) || missing.length) {
+          return json({
+            error: missing.length
+              ? `Add a handle or URL in Socials & Bots for: ${missing.map((t) => t.platform).join(", ")}`
+              : "Add at least one handle or URL in Socials & Bots for the selected platforms.",
+            missingPlatforms: missing.map((t) => t.platform),
+            openSocials: true,
+          }, 400);
+        }
+
+        const assignedBot = assignedBotForGroup(current.socials, groupId);
+        const clip = await resolveClipMeta(token, clipId, clipTitle, clipUrl);
         const post = {
           id: `post-${Date.now()}-${randomHex(3)}`,
           status: action === "schedule" ? "scheduled" : "queued",
           action,
+          mode: action === "schedule" ? "schedule" : "now",
           accountGroup: groupId,
           accountLabel: STUDIO_GROUP_LABELS[groupId],
           platforms,
+          targets,
           caption,
           hashtags,
-          clipId: clipId || null,
-          clipTitle,
-          botName,
+          clipId: clip.id || clipId || null,
+          clipTitle: clip.title || clipTitle,
+          clipUrl: clip.url || clipUrl || null,
+          clip,
+          botName: assignedBot,
+          assignedBot,
           requested_by: actor.displayName || actor.actor,
+          requestedBy: actor.displayName || actor.actor,
           requestedByEmail: actor.email,
           scheduledFor,
+          scheduledAt: scheduledFor,
           createdAt: new Date().toISOString(),
         };
 
-        let job = null;
-        try {
-          job = await dispatchBotEvent(token, {
-            eventType: action === "schedule" ? "social.schedule" : "social.post",
-            targetId: post.id,
-            metadata: { ...post, autoPost: false },
-            createdBy: actor.actor,
-            forceDispatch: true,
-          });
-        } catch {
-          job = null;
-        }
-        post.jobId = job?.id || null;
+        const dispatched = await dispatchPublishJob(token, env, current.socials, post);
+        post.status = dispatched.status;
+        post.statusLabel = dispatched.statusLabel || honestPostStatus(post);
+        post.dispatchStatus = dispatched.dispatchStatus;
+        post.dispatchedAt = dispatched.dispatchedAt;
+        post.dispatchError = dispatched.dispatchError;
+        post.needsWebhook = dispatched.needsWebhook;
+        post.hint = dispatched.hint || null;
+        post.jobId = dispatched.job?.id || null;
         current.posts = [post, ...(current.posts || [])].slice(0, 200);
         const saved = await saveStudioState(token, actor, current);
-        return json({ post, posts: saved.state.posts, job, persisted: saved.persisted });
+        return json({ post, posts: saved.state.posts, job: dispatched.job, persisted: saved.persisted });
       }
 
       return json({ error: "Not found" }, 404);

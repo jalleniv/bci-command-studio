@@ -22,7 +22,9 @@
 .studio-ops-bot-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:8px;align-items:center;margin-top:10px}
 .studio-ops-bot-row .meta{margin:0}
 .studio-ops-personal-bot{display:grid;gap:8px;margin-top:10px}
-.studio-ops-add-bot{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,.9fr) minmax(0,1.2fr) auto;gap:6px;align-items:center}
+.studio-ops-add-bot{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,.9fr) minmax(0,1.2fr) auto auto;gap:6px;align-items:center}
+.studio-ops-test-row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}
+.studio-ops-warning{border:1px solid rgba(240,180,41,.45);background:#2a1c08cc;color:var(--gold);border-radius:16px;padding:10px 12px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .studio-ops-personal-hint{margin:0;font-size:11px}
 .studio-ops-savebar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 .studio-ops-chat{display:grid;grid-template-rows:auto minmax(180px,1fr) auto;min-height:320px}

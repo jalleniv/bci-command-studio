@@ -37,6 +37,7 @@
     posts: loadJson(LS_POSTS, []),
     edits: loadJson(LS_EDITS, {}),
     bots: FALLBACK_BOTS.slice(),
+    botBridge: null,
     me: null,
     chatClipId: "",
     chatClipTitle: "",
@@ -44,6 +45,8 @@
     postClipTitle: "",
     chatOpen: true,
     notice: "",
+    postWarning: "",
+    testResults: {},
     listening: false,
   };
 
@@ -174,6 +177,17 @@
     if (document.querySelector(".library-mosaic, .library-grid")) return "library";
     return null;
   }
+  function clipUrlFromDom(title) {
+    const links = [...document.querySelectorAll("a[href]")];
+    const match = links.find((a) => {
+      const href = a.getAttribute("href") || "";
+      const text = (a.textContent || "") + " " + href;
+      return /download|rendered|\.mp4/i.test(text) && (!title || text.toLowerCase().includes(String(title).toLowerCase()) || /download/i.test(a.textContent || ""));
+    });
+    if (match && match.href && match.href !== "#") return match.href;
+    const video = document.querySelector("video[src], video source[src]");
+    return (video && (video.src || video.getAttribute("src"))) || "";
+  }
   function collectClips() {
     const clips = [];
     const seen = new Set();
@@ -181,7 +195,7 @@
       const title = (el.textContent || "").trim();
       if (!title || seen.has(title)) return;
       seen.add(title);
-      clips.push({ id: clipIdFromTitle(title), title });
+      clips.push({ id: clipIdFromTitle(title), title, url: clipUrlFromDom(title) });
     });
     const desk = document.querySelector(".sample-tag");
     const deskTitle = document.querySelector(".cutting-layout .panel:last-child h3, .panel h3");
@@ -189,8 +203,30 @@
       const title = (deskTitle.textContent || "").trim();
       if (title && !seen.has(title)) clips.unshift({ id: clipIdFromTitle(title), title });
     }
-    if (clips.length === 0) clips.push({ id: "studio-video", title: "Current studio video" });
+    if (clips.length === 0) clips.push({ id: "studio-video", title: "Current studio video", url: clipUrlFromDom("") });
     return clips;
+  }
+  function platformLabel(id) {
+    return (PLATFORMS.find((p) => p.id === id) || {}).label || id;
+  }
+  function missingTargetsFor(groupId, platforms) {
+    const group = state.socials?.groups?.[groupId] || {};
+    return platforms.filter((platform) => {
+      const row = (group.platforms && group.platforms[platform]) || {};
+      return !String(row.handle || "").trim() && !String(row.url || "").trim();
+    });
+  }
+  function postStatusText(post) {
+    if (post.statusLabel) return post.statusLabel;
+    const bot = post.assignedBot || post.botName || "bot";
+    if (post.status === "dispatch_failed") return "Dispatch failed: " + (post.dispatchError || "unknown error");
+    if (post.status === "dispatched") return "Dispatched to " + bot;
+    if (post.status === "scheduled") return post.dispatchStatus === "dispatched" ? "Scheduled · Dispatched to " + bot : "Scheduled";
+    if (post.needsWebhook || post.status === "queued") return post.needsWebhook ? "Queued (no webhook yet)" : "Queued";
+    return post.status || "queued";
+  }
+  function canRetryPost(post) {
+    return post && (post.status === "queued" || post.status === "dispatch_failed" || post.needsWebhook || post.dispatchStatus === "queued" || post.dispatchStatus === "dispatch_failed");
   }
   function ensureClip() {
     const clips = collectClips();
@@ -223,6 +259,7 @@
       if (Array.isArray(data.posts)) { state.posts = data.posts; saveJson(LS_POSTS, state.posts); }
       if (data.edits) { state.edits = data.edits; saveJson(LS_EDITS, state.edits); }
       if (Array.isArray(data.bots) && data.bots.length) state.bots = data.bots;
+      if (data.botBridge) state.botBridge = data.botBridge;
       if (data.me) state.me = data.me;
     } catch {
       try {
@@ -411,6 +448,8 @@
       caseyBot,
       String((state.socials.groups.samuel.personalBots || []).length),
       String((state.socials.groups.casey.personalBots || []).length),
+      state.postWarning || "",
+      JSON.stringify(state.testResults || {}),
     ].join("|");
     if (host.dataset.view === state.view && host.dataset.sig === signature && host.innerHTML) return;
     host.dataset.view = state.view;
@@ -435,10 +474,12 @@
       <div class="studio-ops-add-bot">
         <input data-personal-name="${g.id}" placeholder="Bot Name" value="">
         <input data-personal-id="${g.id}" placeholder="Bot ID (optional)" value="">
-        <input data-personal-webhook="${g.id}" placeholder="Webhook URL (optional)" value="">
+        <input data-personal-webhook="${g.id}" placeholder="Webhook URL (optional)" value="${escapeAttr(data.webhookUrl || "")}">
         <button type="button" class="amber-btn" data-add-bot="${g.id}">Add bot</button>
+        <button type="button" class="ghost" data-test-bot="${g.id}">Test Connection</button>
       </div>
-      <p class="meta studio-ops-personal-hint">Add your own bot here. This list stays personal to ${escapeHtml(g.label)}.</p>
+      <p class="meta studio-ops-personal-hint">Add your own bot here. This list stays personal to ${escapeHtml(g.label)}.${data.webhookUrl ? "" : " Add webhook URL in Socials &amp; Bots for live auto-dispatch."}</p>
+      <p class="meta" data-test-result="${g.id}">${escapeHtml((state.testResults && state.testResults[g.id]) || "")}</p>
     </div>`;
   }
 
@@ -457,8 +498,16 @@
           </label>
         </div>`;
       }).join("");
+      const bridgeLabel = state.botBridge
+        ? (state.botBridge.connected ? "Social Media Manager bridge: Connected" : "Social Media Manager bridge: Not connected")
+        : "Social Media Manager bridge status loads after sign-in";
       const botControl = g.lockedBot
-        ? `<div class="studio-ops-bot-row"><p class="meta">Bot connection</p><strong>${g.lockedBot}</strong></div>`
+        ? `<div class="studio-ops-bot-row"><p class="meta">Bot connection</p><strong>${g.lockedBot}</strong></div>
+           <div class="studio-ops-test-row">
+             <span class="meta">${escapeHtml(bridgeLabel)}</span>
+             <button type="button" class="ghost" data-test-bot="${g.id}">Test Connection</button>
+           </div>
+           <p class="meta" data-test-result="${g.id}">${escapeHtml((state.testResults && state.testResults[g.id]) || "")}</p>`
         : personalBotControl(g, data);
       return `<div class="studio-ops-group">
         <h3>${g.label}</h3>
@@ -485,14 +534,21 @@
     const clips = ensurePostClip();
     const posts = (state.posts || []).map((p) => `<div class="studio-ops-post">
         <strong>${escapeHtml(p.accountLabel || p.accountGroup)} · ${escapeHtml((p.platforms || []).join(", "))}</strong>
-        <div class="meta">${escapeHtml(p.status || "queued")} · bot ${escapeHtml(p.botName || "")} · requested by ${escapeHtml(p.requested_by || p.requestedBy || "")}</div>
-        <div class="meta">${escapeHtml(p.clipTitle || "")}${p.scheduledFor ? " · " + new Date(p.scheduledFor).toLocaleString() : ""}</div>
+        <div class="meta">${escapeHtml(postStatusText(p))} · bot ${escapeHtml(p.assignedBot || p.botName || "")} · requested by ${escapeHtml(p.requested_by || p.requestedBy || "")}</div>
+        <div class="meta">${escapeHtml(p.clipTitle || "")}${p.scheduledFor || p.scheduledAt ? " · " + new Date(p.scheduledFor || p.scheduledAt).toLocaleString() : ""}</div>
+        <p class="muted">${escapeHtml((p.targets || []).map((t) => (t.handle || t.url || t.platform)).join(" · "))}</p>
         <p class="muted">${escapeHtml(p.caption || "")} ${escapeHtml(p.hashtags || "")}</p>
+        ${p.hint ? `<p class="meta">${escapeHtml(p.hint)}</p>` : ""}
+        ${canRetryPost(p) ? `<button type="button" class="ghost" data-retry-post="${escapeAttr(p.id)}">Retry Dispatch</button>` : ""}
       </div>`).join("") || `<p class="studio-ops-empty">No queued or scheduled posts yet. Nothing goes out until a founder clicks Post Now or Schedule.</p>`;
+    const warning = state.postWarning
+      ? `<div class="studio-ops-warning" id="studio-ops-post-warning">${escapeHtml(state.postWarning)} <button type="button" class="ghost" id="studio-ops-open-socials">Open Socials &amp; Bots</button></div>`
+      : "";
     return `<div class="panel hero-copy">
         <h2>Post &amp; Schedule</h2>
         <p>Joe, Samuel, and Casey can post through any of the four account groups. The studio never posts on its own.</p>
       </div>
+      ${warning}
       <div class="panel">
         <h3>Publish from the studio</h3>
         <div class="form-grid">
@@ -543,6 +599,14 @@
   function bindPanel(host) {
     const saveBtn = host.querySelector("#studio-ops-save-socials");
     if (saveBtn) saveBtn.addEventListener("click", () => void saveSocials(host));
+    host.querySelectorAll("[data-test-bot]").forEach((btn) => {
+      btn.addEventListener("click", () => void testBotConnection(host, btn.getAttribute("data-test-bot")));
+    });
+    host.querySelectorAll("[data-retry-post]").forEach((btn) => {
+      btn.addEventListener("click", () => void retryPost(host, btn.getAttribute("data-retry-post")));
+    });
+    const openSocials = host.querySelector("#studio-ops-open-socials");
+    if (openSocials) openSocials.addEventListener("click", () => setOpsView("socials"));
     host.querySelectorAll("[data-add-bot]").forEach((btn) => {
       btn.addEventListener("click", () => void addPersonalBot(host, btn.getAttribute("data-add-bot")));
     });
@@ -602,6 +666,15 @@
       const selected = (group.personalBots || []).find((b) => b.name === group.bot);
       group.botId = selected ? selected.botId : group.botId || "";
       group.webhookUrl = selected ? selected.webhookUrl : group.webhookUrl || "";
+    });
+    host.querySelectorAll("[data-personal-webhook]").forEach((el) => {
+      const group = next.groups[el.getAttribute("data-personal-webhook")];
+      if (!group || group.botLocked) return;
+      const webhookUrl = el.value.trim().slice(0, 400);
+      if (!webhookUrl) return;
+      group.webhookUrl = webhookUrl;
+      const selected = (group.personalBots || []).find((b) => b.name === group.bot);
+      if (selected) selected.webhookUrl = webhookUrl;
     });
     next.groups.bci.bot = "Social Media Manager";
     next.groups.joe.bot = "Social Media Manager";
@@ -674,30 +747,57 @@
     const date = host.querySelector("#studio-ops-date").value;
     const time = host.querySelector("#studio-ops-time").value;
     if (!platforms.length) { state.notice = "Select at least one platform."; renderPanel(); return; }
+    const missing = missingTargetsFor(accountGroup, platforms);
+    if (missing.length) {
+      state.postWarning = "Add a handle or URL in Socials & Bots for: " + missing.map(platformLabel).join(", ") + ".";
+      state.notice = state.postWarning;
+      host.dataset.sig = "";
+      renderPanel();
+      return;
+    }
+    state.postWarning = "";
     let scheduledFor = null;
     if (action === "schedule") {
       if (!date || !time) { state.notice = "Pick a schedule date and time."; renderPanel(); return; }
       scheduledFor = new Date(date + "T" + time).toISOString();
     }
+    const clipMeta = collectClips().find((c) => c.id === clipId) || {};
+    const group = state.socials.groups[accountGroup] || {};
+    const targets = platforms.map((platform) => {
+      const row = (group.platforms && group.platforms[platform]) || {};
+      return { platform, handle: row.handle || "", url: row.url || "", connected: Boolean(row.connected) };
+    });
     const localPost = {
       id: "local-" + Date.now(),
       status: action === "schedule" ? "scheduled" : "queued",
+      statusLabel: action === "schedule" ? "Scheduled" : "Queued",
       action,
+      mode: action === "schedule" ? "schedule" : "now",
       accountGroup,
       accountLabel: (GROUPS.find((g) => g.id === accountGroup) || {}).label,
       platforms,
+      targets,
       caption: link ? (caption ? caption + " " + link : link) : caption,
       hashtags,
       clipId,
       clipTitle,
+      clipUrl: clipMeta.url || link || "",
       botName: assignedBot(accountGroup),
+      assignedBot: assignedBot(accountGroup),
       requested_by: founderName(),
+      requestedBy: founderName(),
       scheduledFor,
+      scheduledAt: scheduledFor,
+      needsWebhook: (accountGroup === "samuel" || accountGroup === "casey") && !String(group.webhookUrl || "").trim(),
+      hint: (accountGroup === "samuel" || accountGroup === "casey") && !String(group.webhookUrl || "").trim()
+        ? "Add webhook URL in Socials & Bots for live auto-dispatch"
+        : "",
       createdAt: new Date().toISOString(),
     };
+    if (localPost.needsWebhook) localPost.statusLabel = "Queued (no webhook yet)";
     state.posts = [localPost, ...(state.posts || [])];
     saveJson(LS_POSTS, state.posts);
-    state.notice = action === "schedule" ? "Scheduled. Waiting in the queue." : "Queued. Waiting for the bot — nothing posted automatically.";
+    state.notice = localPost.statusLabel + ". Nothing posted automatically.";
     try {
       const data = await api("/api/studio/posts", {
         method: "POST",
@@ -709,11 +809,63 @@
           hashtags,
           clipId,
           clipTitle,
+          clipUrl: localPost.clipUrl,
           scheduledFor,
+          scheduledAt: scheduledFor,
         }),
       });
       if (Array.isArray(data.posts)) { state.posts = data.posts; saveJson(LS_POSTS, state.posts); }
-    } catch { /* local queue remains */ }
+      if (data.post && data.post.statusLabel) state.notice = data.post.statusLabel;
+    } catch (err) {
+      const message = err && err.message ? err.message : "";
+      if (/Socials & Bots|handle or URL/i.test(message)) {
+        state.postWarning = message;
+        state.notice = message;
+        state.posts = (state.posts || []).filter((p) => p.id !== localPost.id);
+        saveJson(LS_POSTS, state.posts);
+      }
+    }
+    host.dataset.sig = "";
+    renderPanel();
+  }
+
+  async function testBotConnection(host, groupId) {
+    state.socials = readSocialsFromDom(host);
+    saveJson(LS_SOCIALS, state.socials);
+    const webhookEl = host.querySelector(`[data-personal-webhook="${groupId}"]`);
+    const webhookUrl = ((webhookEl && webhookEl.value) || state.socials.groups[groupId]?.webhookUrl || "").trim();
+    state.testResults = state.testResults || {};
+    state.testResults[groupId] = "Testing connection…";
+    const resultEl = host.querySelector(`[data-test-result="${groupId}"]`);
+    if (resultEl) resultEl.textContent = state.testResults[groupId];
+    try {
+      const data = await api("/api/studio/bot-test", {
+        method: "POST",
+        body: JSON.stringify({ accountGroup: groupId, webhookUrl }),
+      });
+      if (data.botBridge) state.botBridge = data.botBridge;
+      state.testResults[groupId] = data.statusLabel || (data.ok ? "Connected" : "Dispatch failed");
+    } catch (err) {
+      state.testResults[groupId] = "Dispatch failed: " + ((err && err.message) || "Could not reach the studio");
+    }
+    host.dataset.sig = "";
+    renderPanel();
+  }
+
+  async function retryPost(host, postId) {
+    state.notice = "Retrying dispatch…";
+    try {
+      const data = await api("/api/studio/posts", {
+        method: "POST",
+        body: JSON.stringify({ action: "retry", postId }),
+      });
+      if (Array.isArray(data.posts)) { state.posts = data.posts; saveJson(LS_POSTS, state.posts); }
+      state.notice = (data.post && data.post.statusLabel) || "Retry finished.";
+    } catch (err) {
+      const message = (err && err.message) || "Retry failed";
+      if (/Socials & Bots|handle or URL/i.test(message)) state.postWarning = message;
+      state.notice = "Dispatch failed: " + message;
+    }
     host.dataset.sig = "";
     renderPanel();
   }
