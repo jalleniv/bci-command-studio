@@ -75,7 +75,12 @@
     chatClipTitle: GENERAL_CLIP_TITLE,
     postClipId: "",
     postClipTitle: "",
+    postCaption: "",
+    postCaptionEdited: false,
+    postCaptionOpen: false,
     chatOpen: true,
+    botJobs: [],
+    liveProgressStartedAt: 0,
     chatDraft: "",
     clips: [],
     notice: "",
@@ -172,7 +177,7 @@
       };
     }
     groups.bci.platforms.instagram = connectedPlatform("@bcicapital", "https://www.instagram.com/bcicapital/");
-    groups.bci.platforms.facebook = connectedPlatform("@bciacquisitions", "https://www.facebook.com/bciacquisitions");
+    groups.bci.platforms.facebook = connectedPlatform("@bcicapital", "https://www.facebook.com/bcicapital");
     groups.bci.platforms.linkedin = connectedPlatform("BCI Capital", "https://www.linkedin.com/company/bci-capital/");
     groups.bci.platforms.x = connectedPlatform("@bcicapitalio", "https://x.com/bcicapitalio");
     groups.joe.platforms.tiktok = connectedPlatform("@joe.allen121", "https://www.tiktok.com/@joe.allen121");
@@ -196,6 +201,14 @@
           url: String(row.url || "").trim(),
           connected: Boolean(row.connected) || Boolean(String(row.handle || "").trim()) || Boolean(String(row.url || "").trim()),
         };
+      }
+      if (g.id === "bci") {
+        const facebook = group.platforms.facebook || {};
+        const handle = String(facebook.handle || "").trim().toLowerCase();
+        const url = String(facebook.url || "").trim().toLowerCase();
+        if (handle === "@bciacquisitions" || url.includes("facebook.com/bciacquisitions")) {
+          group.platforms.facebook = connectedPlatform("@bcicapital", "https://www.facebook.com/bcicapital");
+        }
       }
       if (g.lockedBot) {
         group.bot = g.lockedBot;
@@ -288,6 +301,8 @@
         renderedUrl: extra && extra.renderedUrl,
         folder: extra && extra.folder,
         mime: extra && extra.mime,
+        caption: extra && extra.caption,
+        notes: extra && extra.notes,
       });
     };
     (state.clips || []).forEach((clip) => remember(clip.title, clip));
@@ -326,6 +341,8 @@
       renderedUrl: clip.rendered_url || "",
       folder: clip.folder || "",
       mime: clip.mime || "",
+      caption: clip.caption || "",
+      notes: clip.auto_sorted_reason || clip.notes || "",
     };
   }
   function formatBytes(bytes) {
@@ -372,6 +389,100 @@
       <em>${escapeHtml(bot.role || "")}</em>
       <i>${escapeHtml(bot.status || "working")}</i>
     </span>`).join("")}</div>`;
+  }
+  function sanitizeStudioCaption(text) {
+    let value = String(text || "").replace(/\s+/g, " ").trim();
+    value = value.replace(/\bBCI\s*\([^)]{0,80}\)/gi, "BCI");
+    value = value.replace(/\bBCI\s+(stands for|means)\b[^.!?]*/gi, "BCI");
+    value = value.replace(/\b(business credit(?:\s*(?:&|and)\s*investments?)|bci acquisitions)\b/gi, "BCI");
+    value = value.replace(/\b(\d+(?:\.\d+)?\s*x|double your(?:\s+\w+){0,3}|guaranteed(?:\s+\w+){0,2}|risk[- ]free)\b/gi, "");
+    return value.replace(/\s+/g, " ").trim().slice(0, 2200);
+  }
+  function autoCaptionForClip(clip) {
+    const title = String((clip && clip.title) || state.postClipTitle || "Studio video").trim() || "Studio video";
+    const existing = sanitizeStudioCaption(clip && clip.caption);
+    if (existing && existing.toLowerCase() !== title.toLowerCase()) return existing;
+    if (String((clip && clip.id) || state.postClipId) === TEXT_POST_ID) return "A short update from BCI.";
+    const folder = String((clip && clip.folder) || "").trim();
+    const notes = sanitizeStudioCaption((clip && (clip.notes || clip.autoSortedReason)) || "");
+    const parts = [title];
+    if (folder) parts.push(folder);
+    if (notes && notes.toLowerCase() !== title.toLowerCase()) parts.push(notes);
+    return sanitizeStudioCaption(parts.join(" · ") + ". Watch the latest from BCI.");
+  }
+  function currentPostClip() {
+    return postClips().find((clip) => clip.id === state.postClipId) || { id: state.postClipId, title: state.postClipTitle };
+  }
+  function ensurePostCaption() {
+    if (state.postCaptionEdited && state.postCaption) return state.postCaption;
+    state.postCaption = autoCaptionForClip(currentPostClip());
+    return state.postCaption;
+  }
+  function jobStatusValue(job) {
+    return String((job && (job.statusDetail || job.status_detail || job.status)) || "").toLowerCase();
+  }
+  function isLiveJobStatus(status) {
+    return ["queued", "dispatched", "running", "working", "bot_working"].includes(String(status || "").toLowerCase());
+  }
+  function activeEditJob() {
+    const clipId = state.chatClipId;
+    const jobs = Array.isArray(state.botJobs) ? state.botJobs : [];
+    return jobs.find((job) => {
+      const target = String(job.target_id || job.targetId || job.payload?.targetId || "");
+      const eventType = String(job.event_type || job.eventType || job.payload?.event || "");
+      return target === clipId && (!eventType || eventType === "clip.edit_request" || eventType === "clip.render" || eventType === "clip.ingest");
+    }) || jobs.find((job) => String(job.target_id || job.targetId || "") === clipId) || null;
+  }
+  function liveProgressModel(thread) {
+    const job = activeEditJob();
+    const lastBot = [...(thread || [])].reverse().find((msg) => msg && msg.role === "bot");
+    const status = jobStatusValue(job) || String((lastBot && lastBot.status) || "").toLowerCase();
+    const live = isLiveJobStatus(status) || Boolean(state.liveProgressStartedAt && (!status || isLiveJobStatus(status)));
+    const started = Date.parse((job && (job.created_at || job.createdAt)) || "") || state.liveProgressStartedAt || 0;
+    const elapsedSec = started ? Math.max(0, Math.floor((Date.now() - started) / 1000)) : 0;
+    const elapsed = Math.floor(elapsedSec / 60) + ":" + String(elapsedSec % 60).padStart(2, "0");
+    let progress = Number(job && (job.progress ?? job.payload?.progress ?? lastBot?.progress));
+    if (!Number.isFinite(progress)) {
+      if (status === "queued") progress = 18;
+      else if (status === "dispatched") progress = 36;
+      else if (status === "running" || status === "working" || status === "bot_working") progress = 64;
+      else if (status === "completed" || status === "done" || status === "finished") progress = 100;
+      else progress = live ? 42 : 0;
+    }
+    const stage = (job && (job.statusDetail || job.status_detail)) || (lastBot && (lastBot.statusDetail || lastBot.status)) || (live ? "Working" : "Idle");
+    const bots = (lastBot && Array.isArray(lastBot.assignedBots) && lastBot.assignedBots.length)
+      ? lastBot.assignedBots
+      : assignedBotsForThread(thread).map((bot) => ({
+        ...bot,
+        status: live ? "working" : ((status === "completed" || status === "done") ? "done" : bot.status),
+      }));
+    const activity = (thread || []).filter((msg) => msg && msg.role === "bot").slice(-6);
+    return { job, live, elapsed, progress: Math.max(0, Math.min(100, progress)), stage, bots, activity, status };
+  }
+  function liveBotProgressHtml(thread) {
+    const model = liveProgressModel(thread);
+    if (!model.live && !model.activity.length && !model.job) return "";
+    const chips = (model.bots || []).map((bot) => {
+      const done = ["done", "completed", "finished"].includes(String(bot.status || "").toLowerCase());
+      const working = !done && (model.live || String(bot.status || "").toLowerCase() === "working");
+      return `<span class="studio-ops-bot-lane${working ? " is-working" : ""}${done ? " is-done" : ""}" title="${escapeAttr((bot.role || "") + " · " + (bot.status || ""))}">
+        <strong>${escapeHtml(bot.name || "")}</strong>
+        <em>${escapeHtml(bot.role || "")}</em>
+        <i>${done ? "✓ Done" : escapeHtml(working ? "Working" : (bot.status || "Working"))}</i>
+      </span>`;
+    }).join("");
+    const stream = model.activity.map((msg) => `<li><strong>${escapeHtml(msg.assignedBot || msg.senderName || "Command Studio")}</strong> ${escapeHtml(msg.statusDetail || msg.status || msg.message || "")}</li>`).join("");
+    return `<div class="studio-ops-live-progress" id="studio-ops-live-progress">
+      <div class="studio-ops-live-head">
+        <strong>Live Bot Progress</strong>
+        <span class="studio-ops-live-pill${model.live ? " is-live" : ""}"><i></i>${model.live ? "Live · Working" : "Live · Idle"}</span>
+        <span class="studio-ops-live-timer" id="studio-ops-live-timer">${escapeHtml(model.elapsed)}</span>
+        <span class="meta">${escapeHtml(model.stage)}</span>
+      </div>
+      <div class="studio-ops-live-bar" aria-hidden="true"><span style="width:${model.progress}%"></span></div>
+      <div class="studio-ops-bot-lanes">${chips}</div>
+      ${stream ? `<ol class="studio-ops-live-stream">${stream}</ol>` : ""}
+    </div>`;
   }
   function parallelBotsBarHtml(thread) {
     const bots = assignedBotsForThread(thread);
@@ -531,6 +642,7 @@
       if (data.edits) { state.edits = data.edits; saveJson(LS_EDITS, state.edits); }
       if (Array.isArray(data.bots) && data.bots.length) state.bots = filterMarketingBotNames(data.bots);
       if (data.botBridge) state.botBridge = data.botBridge;
+      if (Array.isArray(data.jobs)) state.botJobs = data.jobs;
       if (data.me) state.me = data.me;
       if (!state.botBridge) {
         try {
@@ -588,7 +700,12 @@
     renderPanel();
     renderChat();
     injectPostThisVideo();
-    if (view === "chat") void refreshChatHistory();
+    if (view === "chat") {
+      void refreshChatHistory();
+      startLiveProgress();
+    } else {
+      stopLiveProgress();
+    }
   }
 
   function injectNav() {
@@ -817,6 +934,10 @@
       clipStatusLabel(selectedChatClip()),
       clipPreviewUrl(selectedChatClip()),
       assignedBotsForThread(state.edits[state.chatClipId] || []).map((bot) => bot.status).join(","),
+      state.postCaption || "",
+      state.postCaptionOpen ? "1" : "0",
+      liveProgressModel(state.edits[state.chatClipId] || []).live ? "1" : "0",
+      String((state.botJobs && state.botJobs[0] && (state.botJobs[0].updated_at || state.botJobs[0].status)) || ""),
     ].join("|");
     if (host.dataset.view === state.view && host.dataset.sig === signature && host.innerHTML) return;
     const draftEl = host.querySelector("#studio-ops-chat-input");
@@ -953,9 +1074,16 @@
         <div class="studio-ops-platforms" id="studio-ops-platform-picks">
           ${PLATFORMS.map((p) => `<label><input type="checkbox" value="${p.id}" checked> ${p.label}</label>`).join("")}
         </div>
-        <label class="meta" style="display:grid;gap:4px;margin-top:8px">Caption
-          <textarea id="studio-ops-caption" placeholder="Write the caption"></textarea>
-        </label>
+        <div class="studio-ops-caption-box">
+          <div class="studio-ops-caption-head">
+            <span class="meta">Auto-written by Command Studio</span>
+            <button type="button" class="ghost" id="studio-ops-edit-caption">${state.postCaptionOpen ? "Hide caption" : "Edit caption"}</button>
+          </div>
+          <p class="studio-ops-caption-preview" id="studio-ops-caption-preview">${escapeHtml(ensurePostCaption())}</p>
+          <label class="meta studio-ops-caption-edit" ${state.postCaptionOpen ? "" : "hidden"}>Caption
+            <textarea id="studio-ops-caption">${escapeHtml(ensurePostCaption())}</textarea>
+          </label>
+        </div>
         <label class="meta" style="display:grid;gap:4px;margin-top:8px">Hashtags
           <input id="studio-ops-hashtags" placeholder="#bci #capital">
         </label>
@@ -1012,10 +1140,32 @@
       clip.addEventListener("change", () => {
         state.postClipId = clip.value;
         state.postClipTitle = clip.options[clip.selectedIndex] ? clip.options[clip.selectedIndex].textContent : "";
+        state.postCaptionEdited = false;
+        state.postCaption = autoCaptionForClip(currentPostClip());
         const linkRow = host.querySelector("#studio-ops-link-row");
         if (linkRow) linkRow.hidden = clip.value !== TEXT_POST_ID;
+        host.dataset.sig = "";
+        renderPanel();
       });
     }
+    const editCaption = host.querySelector("#studio-ops-edit-caption");
+    if (editCaption) editCaption.addEventListener("click", () => {
+      const captionEl = host.querySelector("#studio-ops-caption");
+      if (captionEl) {
+        state.postCaption = captionEl.value;
+        state.postCaptionEdited = true;
+      }
+      state.postCaptionOpen = !state.postCaptionOpen;
+      host.dataset.sig = "";
+      renderPanel();
+    });
+    const captionEl = host.querySelector("#studio-ops-caption");
+    if (captionEl) captionEl.addEventListener("input", () => {
+      state.postCaption = captionEl.value;
+      state.postCaptionEdited = true;
+      const preview = host.querySelector("#studio-ops-caption-preview");
+      if (preview) preview.textContent = captionEl.value;
+    });
     const postNow = host.querySelector("#studio-ops-post-now");
     if (postNow) postNow.addEventListener("click", () => void submitPost(host, "post_now"));
     const schedule = host.querySelector("#studio-ops-schedule");
@@ -1132,7 +1282,8 @@
     const clipId = clipSel.value;
     const clipTitle = clipSel.options[clipSel.selectedIndex] ? clipSel.options[clipSel.selectedIndex].textContent : "Studio video";
     const platforms = [...host.querySelectorAll("#studio-ops-platform-picks input:checked")].map((el) => el.value);
-    const caption = host.querySelector("#studio-ops-caption").value.trim();
+    const captionEl = host.querySelector("#studio-ops-caption");
+    const caption = sanitizeStudioCaption((captionEl && captionEl.value) || state.postCaption || ensurePostCaption());
     const hashtags = host.querySelector("#studio-ops-hashtags").value.trim();
     const link = (host.querySelector("#studio-ops-link") && host.querySelector("#studio-ops-link").value.trim()) || "";
     const date = host.querySelector("#studio-ops-date").value;
@@ -1359,12 +1510,14 @@
         </label>
       </div>
       ${clipBarHtml()}
+      ${liveBotProgressHtml(thread)}
       ${parallelBotsBarHtml(thread)}
       <div class="studio-ops-thread" id="studio-ops-thread">${bubbles}</div>
       <div class="studio-ops-chat-chips" aria-hidden="true">
         ${CHAT_CHIPS.map((chip) => `<button type="button" class="studio-ops-chip" data-chip="${escapeAttr(chip)}">${escapeHtml(chip)}</button>`).join("")}
       </div>
       ${pendingAttachHtml()}
+      <p class="studio-ops-drop-hint">Drop raw video here or click Attach Video — tell the bots what you want before or after the edit</p>
       <form class="studio-ops-composer" id="studio-ops-composer">
         <textarea id="studio-ops-chat-input" rows="1" placeholder="${escapeAttr(CHAT_PLACEHOLDER)}"${state.uploadBusy ? " disabled" : ""}></textarea>
         <input id="studio-ops-attach-input" type="file" accept="${FILE_ACCEPT}" hidden>
@@ -1577,13 +1730,41 @@
     }
   }
 
+  let livePollTimer = 0;
+  let liveTickTimer = 0;
+  function stopLiveProgress() {
+    if (livePollTimer) window.clearInterval(livePollTimer);
+    if (liveTickTimer) window.clearInterval(liveTickTimer);
+    livePollTimer = 0;
+    liveTickTimer = 0;
+  }
+  function startLiveProgress() {
+    stopLiveProgress();
+    if (state.view !== "chat" || document.hidden) return;
+    livePollTimer = window.setInterval(() => { void refreshChatHistory(); }, 3000);
+    liveTickTimer = window.setInterval(() => {
+      const timer = document.getElementById("studio-ops-live-timer");
+      if (!timer || state.view !== "chat") return;
+      timer.textContent = liveProgressModel(state.edits[state.chatClipId] || []).elapsed;
+    }, 1000);
+  }
   async function refreshChatHistory() {
     if (!tokenFromSession()) return;
+    try {
+      const studio = await api("/api/studio/state");
+      if (studio.edits) {
+        state.edits = studio.edits;
+        saveJson(LS_EDITS, state.edits);
+      }
+      if (Array.isArray(studio.jobs)) state.botJobs = studio.jobs;
+      if (studio.botBridge) state.botBridge = studio.botBridge;
+    } catch { /* keep the local shared copy */ }
     try {
       const workspace = await api("/api/workspace");
       if (Array.isArray(workspace.clips)) {
         state.clips = workspace.clips.filter((clip) => clip && clip.title).map(mapWorkspaceClip);
       }
+      if (workspace.bot && Array.isArray(workspace.bot.jobs)) state.botJobs = workspace.bot.jobs;
     } catch { /* clip preview can stay on the last copy */ }
     try {
       const data = await api("/api/studio/edits");
@@ -1592,10 +1773,16 @@
         saveJson(LS_EDITS, state.edits);
       }
     } catch { /* keep the local shared copy */ }
+    const model = liveProgressModel(state.edits[state.chatClipId] || []);
+    if (!model.live) state.liveProgressStartedAt = 0;
     const panel = document.getElementById("studio-ops-panel");
     if (panel && state.view === "chat" && !panel.contains(document.activeElement) && !state.uploadBusy) {
       panel.dataset.sig = "";
       renderPanel();
+    }
+    if (state.view === "chat" && model.live && !livePollTimer) startLiveProgress();
+    if (state.view !== "chat" || (!model.live && !state.uploadBusy)) {
+      if (!model.live) stopLiveProgress();
     }
   }
 
@@ -1630,6 +1817,8 @@
     saveJson(LS_EDITS, state.edits);
     state.chatDraft = "";
     state.uploadStatus = "";
+    state.liveProgressStartedAt = Date.now();
+    startLiveProgress();
     const liveInput = document.querySelector("#studio-ops-chat-input");
     if (liveInput) liveInput.value = "";
     if (input && input !== liveInput) input.value = "";
@@ -1820,6 +2009,13 @@
   function boot() {
     installMarketingBotFetchFilter();
     document.addEventListener("click", onDocClick, true);
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) stopLiveProgress();
+      else if (state.view === "chat") {
+        void refreshChatHistory();
+        startLiveProgress();
+      }
+    });
     const obs = new MutationObserver(() => tick());
     obs.observe(document.documentElement, { childList: true, subtree: true });
     tick();
