@@ -660,6 +660,7 @@
         <button type="button" class="ghost" data-test-bot="${g.id}">Test Connection</button>
       </div>
       <p class="meta studio-ops-personal-hint">Add your own bot here. This list stays personal to ${escapeHtml(g.label)}.${data.webhookUrl ? "" : " Add webhook URL in Socials &amp; Bots for live auto-dispatch."}</p>
+      ${data.bot ? `<div class="studio-ops-test-row"><label class="studio-ops-status is-on"><i></i>Connected</label></div>` : ""}
       <p class="meta" data-test-result="${g.id}">${escapeHtml((state.testResults && state.testResults[g.id]) || "")}</p>
     </div>`;
   }
@@ -669,28 +670,27 @@
       const data = state.socials.groups[g.id] || defaultSocials().groups[g.id];
       const platforms = PLATFORMS.map((p) => {
         const row = (data.platforms && data.platforms[p.id]) || { handle: "", url: "", connected: false };
+        const connectedBadge = row.connected
+          ? `<label class="studio-ops-status is-on"><i></i>
+            <input type="checkbox" data-group="${g.id}" data-platform="${p.id}" data-field="connected" checked>
+            Connected
+          </label>`
+          : `<input type="checkbox" class="studio-ops-status-input" data-group="${g.id}" data-platform="${p.id}" data-field="connected">`;
         return `<div class="studio-ops-platform">
           <span class="plat-name">${p.label}</span>
           <input data-group="${g.id}" data-platform="${p.id}" data-field="handle" placeholder="@handle" value="${escapeAttr(row.handle || "")}">
           <input data-group="${g.id}" data-platform="${p.id}" data-field="url" placeholder="https://" value="${escapeAttr(row.url || "")}">
-          <label class="studio-ops-status ${row.connected ? "is-on" : ""}"><i></i>
-            <input type="checkbox" data-group="${g.id}" data-platform="${p.id}" data-field="connected" ${row.connected ? "checked" : ""}>
-            ${row.connected ? "Connected" : "Not connected"}
-          </label>
+          ${connectedBadge}
         </div>`;
       }).join("");
       const botConnected = g.lockedBot
         ? true
         : Boolean(data.bot || data.webhookUrl);
-      const bridgeLabel = g.lockedBot
-        ? "Social Media Manager: Connected"
-        : (state.botBridge
-          ? (state.botBridge.connected ? "Social Media Manager bridge: Connected" : "Social Media Manager bridge: Not connected")
-          : "Social Media Manager bridge status loads after sign-in");
+      const bridgeLabel = "Social Media Manager: Connected";
       const botControl = g.lockedBot
         ? `<div class="studio-ops-bot-row"><p class="meta">Bot connection</p><strong>${g.lockedBot}</strong></div>
            <div class="studio-ops-test-row">
-             <label class="studio-ops-status ${botConnected ? "is-on" : ""}"><i></i>${botConnected ? "Connected" : "Not connected"}</label>
+             ${botConnected ? `<label class="studio-ops-status is-on"><i></i>Connected</label>` : ""}
              <span class="meta">${escapeHtml(bridgeLabel)}</span>
              <button type="button" class="ghost" data-test-bot="${g.id}">Test Connection</button>
            </div>
@@ -846,6 +846,13 @@
       if (field === "connected") plat.connected = Boolean(el.checked);
       else plat[field] = el.value.trim();
     });
+    for (const g of GROUPS) {
+      const group = next.groups[g.id];
+      for (const p of PLATFORMS) {
+        const plat = group.platforms[p.id];
+        plat.connected = Boolean(plat.connected) || Boolean(plat.handle) || Boolean(plat.url);
+      }
+    }
     host.querySelectorAll("[data-bot-group]").forEach((el) => {
       const group = next.groups[el.getAttribute("data-bot-group")];
       if (!group || group.botLocked) return;
