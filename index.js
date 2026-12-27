@@ -13,13 +13,20 @@ const ALLOWED_MIME = new Set([
 ]);
 const FOLDERS = new Set(["Founders On-Camera", "Deal Stories", "Shop B-Roll", "Raven Demos"]);
 const ACTIVE_BOTS = [
-  "Creative Designer", "Content Strategist", "Content Creator", "Social Media Manager",
-  "Brand Strategist", "Trend Scout", "Content Research Analyst", "Paid Ads Manager",
-  "Harvey Spector", "email assisstant", "Legal & Funding", "finances & Legal",
-  "outreach assistant", "Meeting Prep Buddy", "Pitch And Call Coach",
-  "Landing Page Copy Critic", "Community Operations Manager", "Customer Proof Desk",
-  "dr eggbot", "Personal Brand", "Social Risk Cleaner",
+  "Head of Marketing",
+  "Brand Strategist",
+  "Content Strategist",
+  "Content Creator",
+  "Creative Designer",
+  "Social Media Manager",
+  "Content Research Analyst",
+  "Trend Scout",
+  "Paid Ads Manager",
+  "Personal Brand",
+  "Customer Proof Desk",
 ];
+const MARKETING_BOT_SLUGS = new Set(ACTIVE_BOTS.map((name) => slugifyBot(name)));
+const MARKETING_BOT_NAMES = new Set(ACTIVE_BOTS.map((name) => name.toLowerCase()));
 const FOUNDER_NAMES = {
   "milnersamuel40@gmail.com": "Samuel Milner",
   "jalleniv15@gmail.com": "Joe Allen IV",
@@ -36,6 +43,44 @@ function slugifyBot(name) {
     .replace(/&/g, "and")
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-|-$/g, "");
+}
+
+function isMarketingBot(bot) {
+  if (typeof bot === "string") {
+    const name = bot.trim();
+    return MARKETING_BOT_NAMES.has(name.toLowerCase()) || MARKETING_BOT_SLUGS.has(slugifyBot(name));
+  }
+  const name = String(bot?.name ?? "").trim();
+  const slug = String(bot?.slug ?? slugifyBot(name)).trim();
+  return MARKETING_BOT_NAMES.has(name.toLowerCase()) || MARKETING_BOT_SLUGS.has(slug);
+}
+
+function marketingBotRoster(bots) {
+  const incoming = Array.isArray(bots) ? bots : [];
+  return ACTIVE_BOTS.map((name, index) => {
+    const slug = slugifyBot(name);
+    const existing = incoming.find((bot) => {
+      const botName = String(bot?.name ?? "").trim();
+      const botSlug = String(bot?.slug ?? slugifyBot(botName)).trim();
+      return botName.toLowerCase() === name.toLowerCase() || botSlug === slug;
+    });
+    if (existing) {
+      return {
+        ...existing,
+        name,
+        slug: existing.slug || slug,
+        active: true,
+        sort_order: existing.sort_order ?? index + 1,
+      };
+    }
+    return {
+      slug,
+      name,
+      active: true,
+      archived_note: null,
+      sort_order: index + 1,
+    };
+  });
 }
 
 function json(data, status = 200) {
@@ -531,7 +576,7 @@ async function loadWorkspace(token, actor) {
     winners,
     checklist,
     learning: {
-      bots,
+      bots: marketingBotRoster(bots),
       outcomes,
       lessons: lessons.map((l) => ({ ...l, outcome_ids: Array.isArray(l.outcome_ids) ? l.outcome_ids : [] })),
       versions,
@@ -1209,7 +1254,7 @@ export default {
         const feed = {
           generatedAt: new Date().toISOString(),
           note: "This feed stores, governs, and serves shared learning. External live bots adopt approved rules only when connected to read or sync from this feed. It does not silently overwrite any separate bot's hidden prompt.",
-          bots,
+          bots: marketingBotRoster(bots),
           lessons,
         };
         if (path.endsWith(".md")) {
@@ -1550,7 +1595,7 @@ export default {
         const summary = String(body.summary ?? "").trim();
         if (!summary) return json({ error: "Summary is required" }, 400);
         const slug = body.botSlug || slugifyBot(body.bot ?? "");
-        const known = ACTIVE_BOTS.some((n) => slugifyBot(n) === slug);
+        const known = isMarketingBot(slug) || ACTIVE_BOTS.some((n) => slugifyBot(n) === slug);
         if (!known) return json({ error: "Choose an active bot" }, 400);
         const outcome = await recordOutcome(token, {
           botSlug: slug,
