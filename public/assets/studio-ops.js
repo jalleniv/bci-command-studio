@@ -86,6 +86,10 @@
     chatOpen: true,
     botJobs: [],
     liveProgressStartedAt: 0,
+    awaitingReplyAt: 0,
+    videoWorkActive: false,
+    botDetailsOpen: false,
+    phonePreview: null,
     chatDraft: "",
     clips: [],
     notice: "",
@@ -432,6 +436,19 @@
   function isFailedJobStatus(status) {
     return ["failed", "error", "dispatch_failed"].includes(String(status || "").toLowerCase());
   }
+  function isVideoWorkPrompt(message) {
+    return /\b(edit|cut|trim|crop|caption|hook|render|generate|make (a |the )?video|new video|pause|zoom|b-?roll|subtitle|thumbnail|upload)\b/i.test(String(message || ""));
+  }
+  function isAwaitingReply() {
+    return Boolean(state.awaitingReplyAt) && (Date.now() - state.awaitingReplyAt) < 120000;
+  }
+  function threadHasBotReplySince(thread, since) {
+    return (thread || []).some((msg) => {
+      if (!msg || msg.role !== "bot") return false;
+      const at = Date.parse(msg.createdAt || "");
+      return Number.isFinite(at) && at >= since - 1500;
+    });
+  }
   function clipTargetsForJob() {
     const clip = selectedChatClip();
     return new Set([state.chatClipId, clip && clip.id, clip && clip.workspaceId].filter(Boolean).map(String));
@@ -452,8 +469,10 @@
     const jobStatus = jobStatusValue(job);
     const clip = selectedChatClip();
     const clipReady = clipStatusLabel(clip) === "Ready";
-    const optimisticLive = Boolean(state.liveProgressStartedAt) && (Date.now() - state.liveProgressStartedAt) < 20000 && !isDoneJobStatus(jobStatus) && !isFailedJobStatus(jobStatus);
-    const live = isLiveJobStatus(jobStatus) || optimisticLive;
+    const eventType = String((job && (job.event_type || job.eventType || job.payload?.event)) || "");
+    const jobVideoWork = Boolean(job) && (eventType === "clip.render" || eventType === "clip.ingest" || job.payload?.metadata?.videoWork === true || job.payload?.videoWork === true);
+    const optimisticLive = Boolean(state.videoWorkActive && state.liveProgressStartedAt) && (Date.now() - state.liveProgressStartedAt) < 120000 && !isDoneJobStatus(jobStatus) && !isFailedJobStatus(jobStatus);
+    const live = (jobVideoWork && isLiveJobStatus(jobStatus)) || optimisticLive;
     const started = live
       ? (Date.parse((job && (job.created_at || job.createdAt)) || "") || state.liveProgressStartedAt || 0)
       : 0;
@@ -469,6 +488,9 @@
     }
     const header = live ? "WORKING" : (clipReady || isDoneJobStatus(jobStatus) ? "READY" : "IDLE");
     const chipStatus = live ? "Working" : ((header === "READY") ? "Done" : "Standby");
+    const pill = live
+      ? "All 11 bots working"
+      : (header === "READY" ? "All 11 bots done" : "11 bots ready");
     const stage = live
       ? ((job && (job.status_detail || job.statusDetail)) || (lastBot && lastBot.statusDetail) || "Working")
       : (header === "READY" ? "Ready" : "Idle");
@@ -482,7 +504,9 @@
       bots,
       status: jobStatus,
       header,
+      pill,
       showTimer: live,
+      expanded: live || state.botDetailsOpen,
     };
   }
   function liveBotProgressHtml(thread) {
@@ -496,15 +520,14 @@
         <i>${escapeHtml(bot.status || "Standby")}</i>
       </span>`;
     }).join("");
-    return `<div class="studio-ops-live-progress" id="studio-ops-live-progress">
-      <div class="studio-ops-live-head">
-        <strong>Live Bot Progress</strong>
-        <span class="studio-ops-live-pill${model.live ? " is-live" : ""}"><i></i>${escapeHtml(model.header)}</span>
-        ${model.showTimer ? `<span class="studio-ops-live-timer" id="studio-ops-live-timer">${escapeHtml(model.elapsed)}</span>` : ""}
-        <span class="meta">${escapeHtml(model.stage)}</span>
-      </div>
-      <div class="studio-ops-live-bar" aria-hidden="true"><span style="width:${model.progress}%"></span></div>
-      <div class="studio-ops-bot-lanes">${chips}</div>
+    return `<div class="studio-ops-live-progress${model.expanded ? " is-expanded" : ""}" id="studio-ops-live-progress">
+      <button type="button" class="studio-ops-status-pill${model.live ? " is-live" : ""}" id="studio-ops-bot-details" aria-expanded="${model.expanded ? "true" : "false"}">
+        <i></i>
+        <span>${escapeHtml(model.pill)}</span>
+        <em>${model.expanded ? "Hide details" : "Show details"}</em>
+      </button>
+      ${model.expanded ? `<div class="studio-ops-live-bar" aria-hidden="true"><span style="width:${model.progress}%"></span></div>
+      <div class="studio-ops-bot-lanes">${chips}</div>` : ""}
     </div>`;
   }
   function clipStatusLabel(clip) {
@@ -682,15 +705,82 @@
     const isImage = mime.startsWith("image/");
     const media = isImage
       ? `<img class="studio-ops-video-media" src="${escapeAttr(video.url)}" alt="${escapeAttr(video.title || "Video")}">`
-      : `<video class="studio-ops-video-media" src="${escapeAttr(video.url)}" controls playsinline preload="metadata"></video>`;
-    return `<div class="studio-ops-video-card${compact ? " is-compact" : ""}">
-      ${media}
+      : `<video class="studio-ops-video-media" src="${escapeAttr(video.url)}" playsinline preload="metadata" controlslist="nofullscreen"></video>`;
+    return `<div class="studio-ops-video-card${compact ? " is-compact" : ""}" data-phone-preview="${escapeAttr(video.url)}" data-phone-download="${escapeAttr(video.downloadUrl || video.url)}" data-phone-title="${escapeAttr(video.title || "Video")}" data-phone-mime="${escapeAttr(mime)}">
+      <button type="button" class="studio-ops-video-hit" data-phone-open aria-label="Watch in Phone View">
+        ${media}
+      </button>
       ${video.caption ? `<p class="studio-ops-video-caption">${escapeHtml(video.caption)}</p>` : ""}
       <div class="studio-ops-video-actions">
-        <a class="ghost studio-ops-watch" href="${escapeAttr(video.url)}" target="_blank" rel="noopener">Open Full Video</a>
+        <button type="button" class="ghost studio-ops-watch" data-phone-open>Watch in Phone View</button>
         <a class="ghost studio-ops-watch" href="${escapeAttr(video.downloadUrl || video.url)}" download="${escapeAttr((video.title || "video") + ".mp4")}">Download MP4</a>
       </div>
     </div>`;
+  }
+  function phonePreviewHtml() {
+    const preview = state.phonePreview;
+    if (!preview || !preview.url) return "";
+    const isImage = String(preview.mime || "").startsWith("image/");
+    const media = isImage
+      ? `<img class="studio-ops-phone-media" src="${escapeAttr(preview.url)}" alt="${escapeAttr(preview.title || "Video")}">`
+      : `<video class="studio-ops-phone-media" src="${escapeAttr(preview.url)}" controls playsinline preload="metadata" controlslist="nofullscreen"></video>`;
+    return `<div class="studio-ops-phone-modal" id="studio-ops-phone-modal" role="dialog" aria-modal="true" aria-label="Phone preview">
+      <div class="studio-ops-phone-backdrop" data-phone-close></div>
+      <div class="studio-ops-phone-dialog">
+        <button type="button" class="studio-ops-phone-close" data-phone-close aria-label="Close phone preview">×</button>
+        <div class="studio-ops-phone-frame">${media}</div>
+        <div class="studio-ops-phone-actions">
+          <a class="ghost studio-ops-watch" href="${escapeAttr(preview.downloadUrl || preview.url)}" download="${escapeAttr((preview.title || "video") + ".mp4")}">Download MP4</a>
+        </div>
+      </div>
+    </div>`;
+  }
+  function closePhonePreview() {
+    state.phonePreview = null;
+    const modal = document.getElementById("studio-ops-phone-modal");
+    if (modal) modal.remove();
+    document.body.classList.remove("studio-ops-phone-open");
+  }
+  function openPhonePreview(card) {
+    if (!card) return;
+    state.phonePreview = {
+      url: card.getAttribute("data-phone-preview") || "",
+      downloadUrl: card.getAttribute("data-phone-download") || "",
+      title: card.getAttribute("data-phone-title") || "Video",
+      mime: card.getAttribute("data-phone-mime") || "",
+    };
+    closePhonePreview();
+    state.phonePreview = {
+      url: card.getAttribute("data-phone-preview") || "",
+      downloadUrl: card.getAttribute("data-phone-download") || "",
+      title: card.getAttribute("data-phone-title") || "Video",
+      mime: card.getAttribute("data-phone-mime") || "",
+    };
+    document.body.insertAdjacentHTML("beforeend", phonePreviewHtml());
+    document.body.classList.add("studio-ops-phone-open");
+    const modal = document.getElementById("studio-ops-phone-modal");
+    if (!modal) return;
+    modal.querySelectorAll("[data-phone-close]").forEach((el) => el.addEventListener("click", closePhonePreview));
+    const closeBtn = modal.querySelector(".studio-ops-phone-close");
+    if (closeBtn) closeBtn.focus();
+    const media = modal.querySelector("video");
+    if (media) {
+      media.addEventListener("fullscreenchange", () => {
+        if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+      });
+      void media.play().catch(() => {});
+    }
+  }
+  function bindPhonePreview(host) {
+    (host || document).querySelectorAll("[data-phone-preview]").forEach((card) => {
+      card.querySelectorAll("[data-phone-open]").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          openPhonePreview(card);
+        });
+      });
+    });
   }
 
   async function hydrate() {
@@ -1001,11 +1091,14 @@
       (state.postPlatforms || []).join(","),
       state.postScheduleOpen ? "1" : "0",
       liveProgressModel(state.edits[state.chatClipId] || []).live ? "1" : "0",
+      state.botDetailsOpen ? "1" : "0",
+      isAwaitingReply() ? "1" : "0",
       String((state.botJobs && state.botJobs[0] && (state.botJobs[0].updated_at || state.botJobs[0].status)) || ""),
     ].join("|");
     if (host.dataset.view === state.view && host.dataset.sig === signature && host.innerHTML) return;
     const draftEl = host.querySelector("#studio-ops-chat-input");
     if (draftEl) state.chatDraft = draftEl.value;
+    const chatInputFocused = Boolean(draftEl && document.activeElement === draftEl);
     host.dataset.view = state.view;
     host.dataset.sig = signature;
     if (state.view === "socials") host.innerHTML = socialsHtml();
@@ -1026,7 +1119,14 @@
         requestAnimationFrame(showLatest);
       }
       const input = host.querySelector("#studio-ops-chat-input");
-      if (input && state.chatDraft) input.value = state.chatDraft;
+      if (input) {
+        if (state.chatDraft) input.value = state.chatDraft;
+        autosizeChatInput(input);
+        if (chatInputFocused || state.refocusChat) {
+          input.focus();
+          state.refocusChat = false;
+        }
+      }
     }
   }
 
@@ -1228,6 +1328,7 @@
     host.querySelectorAll("[data-retry-post]").forEach((btn) => {
       btn.addEventListener("click", () => void retryPost(host, btn.getAttribute("data-retry-post")));
     });
+    bindPhonePreview(host);
     const openSocials = host.querySelector("#studio-ops-open-socials");
     if (openSocials) openSocials.addEventListener("click", () => setOpsView("socials"));
     host.querySelectorAll("[data-add-bot]").forEach((btn) => {
@@ -1588,14 +1689,7 @@
 
   function clipBarHtml() {
     const clip = selectedChatClip();
-    if (!clip || clip.id === GENERAL_CLIP_ID) {
-      return `<div class="studio-ops-clip-bar is-empty">
-        <div>
-          <strong>General / New Video</strong>
-          <span class="meta">Attach a raw video, then tell the bot how you want it cut.</span>
-        </div>
-      </div>`;
-    }
+    if (!clip || clip.id === GENERAL_CLIP_ID) return "";
     const status = clipStatusLabel(clip) || "Raw";
     return `<div class="studio-ops-clip-bar">
       <div class="studio-ops-clip-meta">
@@ -1604,6 +1698,19 @@
         ${clip.folder ? `<span class="meta">${escapeHtml(clip.folder)}</span>` : ""}
       </div>
     </div>`;
+  }
+  function typingHtml() {
+    if (!isAwaitingReply()) return "";
+    return `<div class="studio-ops-bubble bot studio-ops-typing" id="studio-ops-typing" aria-live="polite">
+      <span class="studio-ops-typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+      Command Studio is typing…
+      <span class="meta">Command Studio</span>
+    </div>`;
+  }
+  function autosizeChatInput(input) {
+    if (!input) return;
+    input.style.height = "auto";
+    input.style.height = Math.min(140, Math.max(44, input.scrollHeight)) + "px";
   }
   function threadVideoHtml(thread) {
     const clip = selectedChatClip();
@@ -1648,41 +1755,39 @@
     const thread = state.edits[state.chatClipId] || [];
     const bubbles = thread.length
       ? thread.map(bubbleHtml).join("")
-      : `<div class="studio-ops-bubble bot">Hi ${escapeHtml(founderName())}. Tell me how you want ${escapeHtml(state.chatClipTitle)} to look, or anything you want switched.<span class="meta">Command Studio</span></div>`;
-    return `<div class="panel studio-ops-chat studio-ops-chat-view" id="studio-ops-chat-drop">
-      <div class="studio-ops-chat-head">
-        <div>
-          <h2>Video Edit Chat</h2>
-          <p class="studio-ops-chat-sub">Drop a raw video here or attach one, then tell the bot how you want it cut — before and after the edit.</p>
-        </div>
-        <label class="meta studio-ops-chat-picker">Video
-          <select id="studio-ops-chat-clip">${clips.map((c) => `<option value="${escapeAttr(c.id)}" ${c.id === state.chatClipId ? "selected" : ""}>${escapeHtml(c.title)}</option>`).join("")}</select>
-        </label>
-      </div>
-      ${clipBarHtml()}
-      ${liveBotProgressHtml(thread)}
-      <div class="studio-ops-thread" id="studio-ops-thread">${bubbles}${threadVideoHtml(thread)}</div>
-      <div class="studio-ops-chat-chips">
+      : `<div class="studio-ops-bubble bot">Hi ${escapeHtml(founderName())}. How can I help?<span class="meta">Command Studio</span></div>`;
+    const chips = thread.length ? "" : `<div class="studio-ops-chat-chips">
         ${CHAT_CHIPS.map((chip) => `<button type="button" class="studio-ops-chip" data-chip="${escapeAttr(chip)}">${escapeHtml(chip)}</button>`).join("")}
+      </div>`;
+    return `<div class="panel studio-ops-chat studio-ops-chat-view" id="studio-ops-chat-drop">
+      <div class="studio-ops-chat-column">
+        <div class="studio-ops-chat-head">
+          <label class="studio-ops-chat-picker">
+            <select id="studio-ops-chat-clip">${clips.map((c) => `<option value="${escapeAttr(c.id)}" ${c.id === state.chatClipId ? "selected" : ""}>${escapeHtml(c.title)}</option>`).join("")}</select>
+          </label>
+          ${liveBotProgressHtml(thread)}
+        </div>
+        ${clipBarHtml()}
+        <div class="studio-ops-thread" id="studio-ops-thread">${bubbles}${threadVideoHtml(thread)}${typingHtml()}</div>
+        ${chips}
+        ${pendingAttachHtml()}
+        <form class="studio-ops-composer" id="studio-ops-composer">
+          <textarea id="studio-ops-chat-input" rows="1" placeholder="${escapeAttr(CHAT_PLACEHOLDER)}"${state.uploadBusy ? " disabled" : ""}></textarea>
+          <input id="studio-ops-attach-input" type="file" accept="${FILE_ACCEPT}" hidden>
+          <button type="button" class="ghost studio-ops-attach-btn" id="studio-ops-attach"${state.uploadBusy ? " disabled" : ""} aria-label="Attach video">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M16.5 6.5v9.25a4.25 4.25 0 1 1-8.5 0V6a2.75 2.75 0 1 1 5.5 0v9.25a1.25 1.25 0 1 1-2.5 0V7h-1.5v8.25a2.75 2.75 0 1 0 5.5 0V6a4.25 4.25 0 1 0-8.5 0v9.75a5.75 5.75 0 1 0 11.5 0V6.5H16.5z"/></svg>
+            <span>Attach</span>
+          </button>
+          <button type="button" class="ghost${state.listening ? " is-listening" : ""}" id="studio-ops-mic"${state.uploadBusy ? " disabled" : ""}>${state.listening ? "Listening" : "Mic"}</button>
+          <button type="submit" class="amber-btn"${state.uploadBusy ? " disabled" : ""}>${state.uploadBusy ? "Uploading" : "Send"}</button>
+        </form>
       </div>
-      ${pendingAttachHtml()}
-      <p class="studio-ops-drop-hint">Drop raw video here or click Attach Video — tell the bots what you want before or after the edit</p>
-      <form class="studio-ops-composer" id="studio-ops-composer">
-        <textarea id="studio-ops-chat-input" rows="1" placeholder="${escapeAttr(CHAT_PLACEHOLDER)}"${state.uploadBusy ? " disabled" : ""}></textarea>
-        <input id="studio-ops-attach-input" type="file" accept="${FILE_ACCEPT}" hidden>
-        <button type="button" class="ghost studio-ops-attach-btn" id="studio-ops-attach"${state.uploadBusy ? " disabled" : ""}>
-          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M16.5 6.5v9.25a4.25 4.25 0 1 1-8.5 0V6a2.75 2.75 0 1 1 5.5 0v9.25a1.25 1.25 0 1 1-2.5 0V7h-1.5v8.25a2.75 2.75 0 1 0 5.5 0V6a4.25 4.25 0 1 0-8.5 0v9.75a5.75 5.75 0 1 0 11.5 0V6.5H16.5z"/></svg>
-          <span>Attach Video</span>
-        </button>
-        <button type="button" class="ghost${state.listening ? " is-listening" : ""}" id="studio-ops-mic"${state.uploadBusy ? " disabled" : ""}>${state.listening ? "Listening" : "Mic"}</button>
-        <button type="submit" class="amber-btn"${state.uploadBusy ? " disabled" : ""}>${state.uploadBusy ? "Uploading" : "Send"}</button>
-      </form>
     </div>`;
   }
 
   function bubbleHtml(msg) {
     const role = msg.role === "founder" ? "founder" : "bot";
-    const who = role === "founder" ? (msg.founder || founderName()) : (msg.assignedBot || msg.senderName || "Command Studio");
+    const who = role === "founder" ? (msg.founder || founderName()) : (msg.senderName || msg.assignedBot || "Command Studio");
     const when = formatChatTime(msg.createdAt);
     const video = messageVideo(msg);
     return `<div class="studio-ops-bubble ${role}">${escapeHtml(msg.message || "")}${video ? videoCardHtml(video) : ""}<span class="meta">${escapeHtml(who)}${when ? " · " + escapeHtml(when) : ""}</span></div>`;
@@ -1701,7 +1806,10 @@
     if (form) form.addEventListener("submit", (e) => { e.preventDefault(); void sendEdit(host); });
     const input = host.querySelector("#studio-ops-chat-input");
     if (input) {
-      input.addEventListener("input", () => { state.chatDraft = input.value; });
+      input.addEventListener("input", () => {
+        state.chatDraft = input.value;
+        autosizeChatInput(input);
+      });
       input.addEventListener("keydown", (e) => {
         if (e.key === "Enter" && !e.shiftKey) {
           e.preventDefault();
@@ -1709,6 +1817,11 @@
         }
       });
     }
+    const details = host.querySelector("#studio-ops-bot-details");
+    if (details) details.addEventListener("click", () => {
+      state.botDetailsOpen = !state.botDetailsOpen;
+      refreshChatPanel();
+    });
     host.querySelectorAll("[data-chip]").forEach((chip) => {
       chip.addEventListener("click", () => {
         const field = host.querySelector("#studio-ops-chat-input");
@@ -1890,16 +2003,14 @@
   function startLiveProgress() {
     stopLiveProgress();
     if (state.view !== "chat" || document.hidden) return;
-    livePollTimer = window.setInterval(() => { void refreshChatHistory(); }, 3000);
+    const cadence = isAwaitingReply() ? 1500 : 3000;
+    livePollTimer = window.setInterval(() => { void refreshChatHistory(); }, cadence);
     liveTickTimer = window.setInterval(() => {
-      const timer = document.getElementById("studio-ops-live-timer");
-      if (!timer || state.view !== "chat") return;
-      const model = liveProgressModel(state.edits[state.chatClipId] || []);
-      if (!model.showTimer) {
-        timer.remove();
-        return;
+      if (state.awaitingReplyAt && !isAwaitingReply()) {
+        state.awaitingReplyAt = 0;
+        startLiveProgress();
+        refreshChatPanel();
       }
-      timer.textContent = model.elapsed;
     }, 1000);
   }
   async function refreshChatHistory() {
@@ -1927,14 +2038,21 @@
         saveJson(LS_EDITS, state.edits);
       }
     } catch { /* keep the local shared copy */ }
-    const model = liveProgressModel(state.edits[state.chatClipId] || []);
-    if (!model.live) state.liveProgressStartedAt = 0;
+    const thread = state.edits[state.chatClipId] || [];
+    if (state.awaitingReplyAt && threadHasBotReplySince(thread, state.awaitingReplyAt)) {
+      state.awaitingReplyAt = 0;
+    }
+    const model = liveProgressModel(thread);
+    if (!model.live) {
+      state.liveProgressStartedAt = 0;
+      if (!isAwaitingReply()) state.videoWorkActive = false;
+    }
     const panel = document.getElementById("studio-ops-panel");
-    if (panel && state.view === "chat" && !panel.contains(document.activeElement) && !state.uploadBusy) {
+    if (panel && state.view === "chat" && !state.uploadBusy) {
       panel.dataset.sig = "";
       renderPanel();
     }
-    if (state.view === "chat" && !livePollTimer) startLiveProgress();
+    if (state.view === "chat" && (!livePollTimer || isAwaitingReply())) startLiveProgress();
     if (state.view !== "chat") stopLiveProgress();
   }
 
@@ -1968,22 +2086,20 @@
       videoClipId: (attachedClip && (attachedClip.workspaceId || attachedClip.id)) || undefined,
       createdAt: new Date().toISOString(),
     });
-    thread.push({
-      role: "bot",
-      assignedBot: "All 11 Marketing Bots",
-      parallelMode: PARALLEL_EDIT_MODE,
-      assignedBots: parallelEditBots("working"),
-      message: "Got it. All 11 marketing bots are working in parallel on “" + clipTitle + "”…",
-      createdAt: new Date().toISOString(),
-    });
     state.edits[clipId] = thread;
     saveJson(LS_EDITS, state.edits);
     state.chatDraft = "";
     state.uploadStatus = "";
-    state.liveProgressStartedAt = Date.now();
+    state.awaitingReplyAt = Date.now();
+    state.videoWorkActive = Boolean(pendingName || attachedUrl || isVideoWorkPrompt(message));
+    state.liveProgressStartedAt = state.videoWorkActive ? Date.now() : 0;
+    state.refocusChat = true;
     startLiveProgress();
     const liveInput = document.querySelector("#studio-ops-chat-input");
-    if (liveInput) liveInput.value = "";
+    if (liveInput) {
+      liveInput.value = "";
+      autosizeChatInput(liveInput);
+    }
     if (input && input !== liveInput) input.value = "";
     const panel = document.getElementById("studio-ops-panel");
     if (panel) panel.dataset.sig = "";
@@ -1991,7 +2107,13 @@
     try {
       const data = await api("/api/studio/edits", {
         method: "POST",
-        body: JSON.stringify({ clipId, clipTitle, message }),
+        body: JSON.stringify({
+          clipId,
+          clipTitle,
+          message,
+          videoUrl: attachedUrl || undefined,
+          clipAttached: Boolean(pendingName || attachedUrl),
+        }),
       });
       if (Array.isArray(data.thread)) {
         state.edits[clipId] = data.thread;
@@ -1999,32 +2121,23 @@
       } else if (data.edits) {
         state.edits = data.edits;
         saveJson(LS_EDITS, state.edits);
-      } else {
-        thread[thread.length - 1] = {
-          role: "bot",
-          assignedBot: "All 11 Marketing Bots",
-          parallelMode: PARALLEL_EDIT_MODE,
-          assignedBots: Array.isArray(data.assignedBots) ? data.assignedBots : parallelEditBots("working"),
-          message: data.confirmation || "Logged your edit request.",
-          createdAt: new Date().toISOString(),
-        };
-        state.edits[clipId] = thread;
-        saveJson(LS_EDITS, state.edits);
       }
+      if (data.videoWork) state.videoWorkActive = true;
     } catch {
-      thread[thread.length - 1] = {
+      state.awaitingReplyAt = 0;
+      thread.push({
         role: "bot",
-        assignedBot: "All 11 Marketing Bots",
-        parallelMode: PARALLEL_EDIT_MODE,
-        assignedBots: parallelEditBots("working"),
-        message: "Logged on this device for " + clipTitle + ". All 11 marketing bots will sync this edit request when the connection is back.",
+        senderName: "Command Studio",
+        assignedBot: "Command Studio",
+        message: "Couldn't send that just now. Try again.",
         createdAt: new Date().toISOString(),
-      };
+      });
       state.edits[clipId] = thread;
       saveJson(LS_EDITS, state.edits);
     }
     const hostEl = document.getElementById("studio-ops-panel");
     if (hostEl) hostEl.dataset.sig = "";
+    state.refocusChat = true;
     renderPanel();
   }
 
@@ -2172,6 +2285,9 @@
   function boot() {
     installMarketingBotFetchFilter();
     document.addEventListener("click", onDocClick, true);
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && state.phonePreview) closePhonePreview();
+    });
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) stopLiveProgress();
       else if (state.view === "chat") {
