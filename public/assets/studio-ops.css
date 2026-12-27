@@ -64,11 +64,14 @@
 .studio-ops-chat-this-card{background:#06242ed6;border:1px solid rgba(94,234,212,.4);color:#fff;margin-right:4px}
 .library-card .studio-ops-post-this-card,.cut-card .studio-ops-post-this-card,.library-card .studio-ops-chat-this-card,.cut-card .studio-ops-chat-this-card{align-self:flex-start}
 @media(max-width:860px){
-  .studio-ops-grid,.studio-ops-bot-row,.studio-ops-platform,.studio-ops-add-bot{grid-template-columns:1fr}
+  .studio-ops-grid,.studio-ops-bot-row,.studio-ops-add-bot{grid-template-columns:1fr}
+  .studio-ops-platform{grid-template-columns:minmax(0,1fr) auto}
+  .studio-ops-platform input{grid-column:1 / -1}
   .studio-ops-composer{grid-template-columns:minmax(0,1fr) auto}
   .studio-ops-composer .amber-btn{grid-column:1 / -1}
   .studio-ops-header-post,.studio-ops-header-chat{width:100%}
   .studio-ops-nav-wrap{margin-bottom:10px}
   .studio-ops-chat-picker{min-width:100%}
-  .studio-ops-chat-view{min-height:calc(100vh - 220px)}
+  #studio-ops-panel[data-view="chat"]{height:auto;min-height:0}
+  .studio-ops-chat-view{height:calc(100dvh - 360px);min-height:280px}
 }
