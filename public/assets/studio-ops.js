@@ -884,7 +884,7 @@
     const modal = document.getElementById("studio-ops-phone-modal");
     if (modal) modal.remove();
     document.body.classList.remove("studio-ops-phone-open");
-    if (wasOpen && state.view === "chat") renderPanel();
+    if (wasOpen && (state.view === "chat" || state.view === "post")) renderPanel();
   }
   function openPhonePreview(card) {
     if (!card) return;
@@ -1195,7 +1195,7 @@
       return;
     }
     host.hidden = false;
-    if (state.view === "chat" && chatRenderLocked() && host.dataset.view === "chat" && host.innerHTML) return;
+    if (chatRenderLocked() && host.dataset.view === state.view && host.innerHTML) return;
     const samuelBot = (state.socials.groups.samuel && state.socials.groups.samuel.bot) || "";
     const caseyBot = (state.socials.groups.casey && state.socials.groups.casey.bot) || "";
     const thread = threadForClipId(state.chatClipId);
@@ -1491,10 +1491,17 @@
       const media = thumb
         ? `<img src="${escapeAttr(thumb)}" alt="">`
         : (video ? `<video src="${escapeAttr(video)}" muted playsinline preload="metadata"></video>` : `<span>No preview</span>`);
-      return `<button type="button" class="studio-ops-video-pick${on ? " is-on" : ""}" data-post-clip="${escapeAttr(clip.id)}">
+      const previewUrl = video || thumb;
+      const mime = clip.mime || (thumb && !video ? "image/jpeg" : "video/mp4");
+      const downloadUrl = playableMediaUrl(downloadUrlForClip(clip, previewUrl)) || previewUrl;
+      const watchBtn = previewUrl
+        ? `<button type="button" class="ghost studio-ops-watch studio-ops-video-pick-watch" data-post-watch data-phone-open aria-label="Watch ${escapeAttr(clip.title || "video")}"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3.1 1.7v8.6L10.2 6z" fill="currentColor"/></svg>Watch</button>`
+        : "";
+      return `<div class="studio-ops-video-pick${on ? " is-on" : ""}" role="button" tabindex="0" data-post-clip="${escapeAttr(clip.id)}" data-phone-preview="${escapeAttr(previewUrl)}" data-phone-download="${escapeAttr(downloadUrl)}" data-phone-title="${escapeAttr(clip.title || "Video")}" data-phone-mime="${escapeAttr(mime)}" data-phone-clip="${escapeAttr(clip.workspaceId || clip.id || "")}">
         <span class="studio-ops-video-pick-media">${media}</span>
         <strong>${escapeHtml(clip.title)}</strong>
-      </button>`;
+        ${watchBtn}
+      </div>`;
     }).join("") || `<p class="studio-ops-empty">${collectClips({ allowEmpty: true }).some((clip) => clip && clip.id !== TEXT_POST_ID) ? "Every finished video is already posted or scheduled." : "No finished videos yet. Drop a raw clip in Video Edit Chat first."}</p>`;
     const group = state.socials?.groups?.[state.postAccountGroup] || {};
     const platformBoxes = PLATFORMS.map((p) => {
@@ -1582,9 +1589,9 @@
         renderPanel();
       });
     });
-    host.querySelectorAll("[data-post-clip]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const clipId = btn.getAttribute("data-post-clip") || "";
+    host.querySelectorAll("[data-post-clip]").forEach((card) => {
+      const selectClip = () => {
+        const clipId = card.getAttribute("data-post-clip") || "";
         const clip = unpostedPostClips().find((item) => item.id === clipId) || clipByAnyId(clipId);
         state.postClipId = clipId;
         state.postClipTitle = (clip && clip.title) || clipId;
@@ -1592,6 +1599,23 @@
         state.postCaption = autoCaptionForClip(clip || currentPostClip());
         host.dataset.sig = "";
         renderPanel();
+      };
+      card.addEventListener("click", (e) => {
+        if (e.target.closest("[data-post-watch], [data-phone-open]")) return;
+        selectClip();
+      });
+      card.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        if (e.target.closest("[data-post-watch], [data-phone-open]")) return;
+        e.preventDefault();
+        selectClip();
+      });
+    });
+    host.querySelectorAll("[data-post-watch]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openPhonePreview(btn.closest("[data-phone-preview]"));
       });
     });
     host.querySelectorAll("[data-post-platform]").forEach((btn) => {
