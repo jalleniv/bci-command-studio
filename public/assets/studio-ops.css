@@ -42,6 +42,7 @@
 .studio-ops-post strong{display:block;font-size:13px}
 .studio-ops-empty{color:var(--muted);font-size:13px}
 .studio-ops-link-row{display:grid;gap:4px;margin-top:8px}
+.studio-ops-link-row[hidden]{display:none}
 .studio-ops-post-this-view{margin-left:auto}
 .studio-ops-post-this-card{position:relative;z-index:2;display:inline-flex;margin-top:4px;border:0;border-radius:999px;padding:4px 8px;background:linear-gradient(180deg,#ffd27a,#e39a22);color:#2a1604;font-size:10px;font-weight:700;line-height:1.2;cursor:pointer}
 .library-card .studio-ops-post-this-card,.cut-card .studio-ops-post-this-card{align-self:flex-start}

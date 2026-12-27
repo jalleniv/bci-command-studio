@@ -233,6 +233,7 @@
   }
 
   function setOpsView(view, clip) {
+    if (view !== state.view) state.notice = "";
     state.view = view;
     if (clip && clip.id) {
       state.postClipId = clip.id;
