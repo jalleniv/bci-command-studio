@@ -87,6 +87,23 @@
 .studio-ops-empty{color:var(--muted);font-size:13px}
 .studio-ops-link-row{display:grid;gap:4px;margin-top:8px}
 .studio-ops-link-row[hidden]{display:none}
+.studio-ops-caption-box{display:grid;gap:6px;margin-top:8px;padding:8px 10px;border:1px solid rgba(94,234,212,.22);border-radius:14px;background:#06242ea8}
+.studio-ops-caption-head{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between}
+.studio-ops-caption-preview{margin:0;font-size:13px;line-height:1.4}
+.studio-ops-caption-edit[hidden]{display:none}
+.studio-ops-drop-hint{margin:0 0 8px;color:var(--muted);font-size:12px;line-height:1.4}
+.studio-ops-live-progress{display:grid;gap:8px;margin:8px 0 0;padding:8px 10px;border:1px solid rgba(94,234,212,.28);border-radius:14px;background:#06242ea8}
+.studio-ops-live-head{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.studio-ops-live-pill{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:2px 8px;font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--cyan);border:1px solid rgba(94,234,212,.35)}
+.studio-ops-live-pill i{width:8px;height:8px;border-radius:50%;background:var(--cyan);display:inline-block}
+.studio-ops-live-pill.is-live i{animation:studio-ops-pulse 1.2s ease-in-out infinite;box-shadow:0 0 8px var(--cyan)}
+.studio-ops-live-timer{font-variant-numeric:tabular-nums;font-weight:700;color:var(--gold)}
+.studio-ops-live-bar{height:6px;border-radius:999px;background:#041c24;overflow:hidden}
+.studio-ops-live-bar span{display:block;height:100%;background:linear-gradient(90deg,#5eead4,#f0b429);transition:width .3s ease}
+.studio-ops-live-stream{margin:0;padding:0 0 0 16px;display:grid;gap:4px;color:var(--muted);font-size:12px}
+.studio-ops-bot-lane.is-working i{animation:studio-ops-pulse 1.2s ease-in-out infinite}
+.studio-ops-bot-lane.is-done i{color:var(--gold)}
+@keyframes studio-ops-pulse{0%,100%{opacity:.45}50%{opacity:1}}
 .studio-ops-post-this-view,.studio-ops-chat-this-view{margin-left:auto}
 .studio-ops-chat-this-view{margin-left:8px}
 .studio-ops-post-this-card,.studio-ops-chat-this-card{position:relative;z-index:2;display:inline-flex;margin-top:4px;border:0;border-radius:999px;padding:4px 8px;background:linear-gradient(180deg,#ffd27a,#e39a22);color:#2a1604;font-size:10px;font-weight:700;line-height:1.2;cursor:pointer}

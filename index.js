@@ -389,6 +389,20 @@ function buildRoutinePrompt(conn) {
     `5. event === "learning.sync"`,
     `   - Read GET ${base}/api/learning/feed.json and propose durable lessons or log outcomes via POST ${base}/api/bot/learning/sync.`,
     ``,
+    `6. event === "clip.edit_request"`,
+    `   - You are Command Studio, the primary owner of Video Edit Chat and Command Studio operations.`,
+    `   - All 11 marketing bots work in parallel on this edit (payload.parallelMode === "all_11_bots"). Creative Designer stays on the 11-bot roster as the cuts/render lane.`,
+    `   - Mark running: POST ${base}/api/bot/jobs/<jobId>/status with { "status": "running" }.`,
+    `   - Read the shared Video Edit Chat thread:`,
+    `     GET ${base}/api/bot/edits?clipId=<targetId>`,
+    `     Headers: X-Studio-Bot-Token: ${conn.callback_token}`,
+    `   - Download the clip when payload.metadata.clipId is a real clip: GET ${base}/api/bot/clips/<targetId>/file.`,
+    `   - Apply the founder instructions in payload.metadata.message, then upload the finished MP4 to POST ${base}/api/bot/clips/<targetId>/render when a render is needed.`,
+    `   - Reply in the same Video Edit Chat thread so all three founders see it:`,
+    `     POST ${base}/api/bot/edits/<targetId>/reply`,
+    `     Headers: X-Studio-Bot-Token: ${conn.callback_token}, Content-Type: application/json`,
+    `     Body: { "message": "...", "clipTitle": "...", "status": "completed", "editedUrl": "...", "jobId": "<jobId>", "senderName": "Command Studio", "assignedBot": "Command Studio" }`,
+    ``,
     `If any step fails, report it via POST ${base}/api/bot/jobs/<jobId>/status with { "status": "failed", "error": "<short reason>" }.`,
   ].join("\n");
 }
@@ -423,7 +437,17 @@ function buildCallbackEndpoints(base, eventType, targetId) {
     learningSync: `${clean}/api/bot/learning/sync`,
     recordOutcome: `${clean}/api/bot/learning/outcome`,
     proposeLesson: `${clean}/api/bot/learning/lesson`,
+    edits: `${clean}/api/bot/edits`,
   };
+  if (targetId && eventType === "clip.edit_request") {
+    return {
+      ...common,
+      edits: `${clean}/api/bot/edits?clipId=${encodeURIComponent(targetId)}`,
+      editReply: `${clean}/api/bot/edits/${encodeURIComponent(targetId)}/reply`,
+      downloadClip: `${clean}/api/bot/clips/${targetId}/file`,
+      render: `${clean}/api/bot/clips/${targetId}/render`,
+    };
+  }
   if (targetId && (eventType === "clip.ingest" || eventType === "clip.cuts_updated" || eventType === "clip.render")) {
     return {
       ...common,
@@ -681,7 +705,7 @@ function defaultSocials() {
   for (const p of STUDIO_PLATFORMS) platforms[p] = emptyPlatform();
   const bciPlatforms = structuredClone(platforms);
   bciPlatforms.instagram = connectedPlatform("@bcicapital", "https://www.instagram.com/bcicapital/");
-  bciPlatforms.facebook = connectedPlatform("@bciacquisitions", "https://www.facebook.com/bciacquisitions");
+  bciPlatforms.facebook = connectedPlatform("@bcicapital", "https://www.facebook.com/bcicapital");
   bciPlatforms.linkedin = connectedPlatform("BCI Capital", "https://www.linkedin.com/company/bci-capital/");
   bciPlatforms.x = connectedPlatform("@bcicapitalio", "https://x.com/bcicapitalio");
   const joePlatforms = structuredClone(platforms);
@@ -766,6 +790,14 @@ function sanitizeSocials(raw) {
         group.platforms[p] = sanitizePlatform(plats[p]);
       } else {
         group.platforms[p] = sanitizePlatform(group.platforms[p]);
+      }
+    }
+    if (id === "bci") {
+      const facebook = group.platforms.facebook || {};
+      const handle = String(facebook.handle || "").trim().toLowerCase();
+      const url = String(facebook.url || "").trim().toLowerCase();
+      if (handle === "@bciacquisitions" || url.includes("facebook.com/bciacquisitions")) {
+        group.platforms.facebook = connectedPlatform("@bcicapital", "https://www.facebook.com/bcicapital");
       }
     }
   }
@@ -896,6 +928,9 @@ async function resolveClipMeta(token, clipId, clipTitle, clipUrl) {
     if (clip) {
       meta.id = clip.id || meta.id;
       meta.title = clip.title || meta.title;
+      meta.caption = clip.caption || "";
+      meta.folder = clip.folder || "";
+      meta.notes = clip.auto_sorted_reason || "";
       const path = clip.render_path || clip.storage_path;
       if (path) {
         const signed = await signStorageUrls(token, [path], 3600);
@@ -1259,7 +1294,7 @@ async function writeStudioEdit(token, actor, request) {
         clipTitle,
         message,
         general,
-        assignedBot: "Creative Designer",
+        assignedBot: "Command Studio",
         parallelMode: PARALLEL_EDIT_MODE,
         assignedBots,
         founder: actor.displayName || actor.actor,
@@ -1277,7 +1312,7 @@ async function writeStudioEdit(token, actor, request) {
 
   try {
     await recordOutcome(token, {
-      botSlug: "creative-designer",
+      botSlug: "command-studio",
       actionType: "video-edit-request",
       summary: `${actor.displayName || actor.actor} asked all 11 marketing bots to edit ${clipTitle}`,
       score: 7,
@@ -1318,6 +1353,213 @@ async function writeStudioEdit(token, actor, request) {
     parallelMode: PARALLEL_EDIT_MODE,
     assignedBots,
   });
+}
+
+function sanitizeStudioCaption(text) {
+  let value = String(text || "").replace(/\s+/g, " ").trim();
+  value = value.replace(/\bBCI\s*\([^)]{0,80}\)/gi, "BCI");
+  value = value.replace(/\bBCI\s+(stands for|means)\b[^.!?]*/gi, "BCI");
+  value = value.replace(/\b(business credit(?:\s*(?:&|and)\s*investments?)|bci acquisitions)\b/gi, "BCI");
+  value = value.replace(/\b(\d+(?:\.\d+)?\s*x|double your(?:\s+\w+){0,3}|guaranteed(?:\s+\w+){0,2}|risk[- ]free)\b/gi, "");
+  return value.replace(/\s+/g, " ").trim().slice(0, 2200);
+}
+
+function autoStudioCaption(clip) {
+  const title = String(clip?.title || "Studio video").trim() || "Studio video";
+  const existing = sanitizeStudioCaption(clip?.caption);
+  if (existing && existing.toLowerCase() !== title.toLowerCase()) return existing;
+  if (String(clip?.id || "") === "text-link-post") return "A short update from BCI.";
+  const folder = String(clip?.folder || "").trim();
+  const notes = sanitizeStudioCaption(clip?.notes || clip?.autoSortedReason || clip?.auto_sorted_reason || "");
+  const parts = [title];
+  if (folder) parts.push(folder);
+  if (notes && notes.toLowerCase() !== title.toLowerCase()) parts.push(notes);
+  return sanitizeStudioCaption(`${parts.join(" · ")}. Watch the latest from BCI.`);
+}
+
+function botCallbackToken(request) {
+  const header = String(request.headers.get("x-studio-bot-token") || "").trim();
+  if (header) return header;
+  const auth = String(request.headers.get("authorization") || "");
+  return auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
+}
+
+function botBridgeHeaders(token, extra = {}) {
+  return {
+    "x-studio-bot-token": token,
+    authorization: "Bearer " + token,
+    ...extra,
+  };
+}
+
+function studioServiceToken(env) {
+  return String(env?.SUPABASE_SERVICE_ROLE_KEY || env?.SUPABASE_SERVICE_KEY || "").trim();
+}
+
+async function resolveBotCallback(request) {
+  const token = botCallbackToken(request);
+  if (!token) return { ok: false, response: json({ error: "Unauthorized bot token" }, 401) };
+  try {
+    const res = await fetch(`${BRIDGE_BASE}/api/bot/jobs`, { headers: botBridgeHeaders(token) });
+    if (res.status === 401 || res.status === 403) {
+      const body = await res.json().catch(() => ({ error: "Unauthorized bot token" }));
+      return { ok: false, response: json({ error: body.error || "Unauthorized bot token" }, res.status) };
+    }
+    const payload = await res.json().catch(() => null);
+    if (!res.ok) return { ok: false, response: json({ error: "Unauthorized bot token" }, 401) };
+    return { ok: true, token, payload };
+  } catch {
+    return { ok: false, response: json({ error: "Unauthorized bot token" }, 401) };
+  }
+}
+
+function jobsFromBridgePayload(payload) {
+  if (Array.isArray(payload)) return payload;
+  if (Array.isArray(payload?.jobs)) return payload.jobs;
+  if (payload && typeof payload === "object" && payload.id) return [payload];
+  return [];
+}
+
+function studioStateFromBridgePayload(payload) {
+  const jobs = jobsFromBridgePayload(payload);
+  const row = jobs.find((job) => job && (job.id === STUDIO_STATE_JOB_ID || job.event_type === STUDIO_STATE_EVENT_TYPE));
+  return studioStateFromJobPayload(row?.payload) || studioStateFromJobPayload(payload);
+}
+
+async function loadStudioStateForBot(botToken, bridgePayload, env) {
+  const service = studioServiceToken(env);
+  if (service) {
+    try {
+      return await loadStudioState(service);
+    } catch {
+      // fall through to the bot-bridge copy
+    }
+  }
+  const fromBridge = studioStateFromBridgePayload(bridgePayload);
+  if (fromBridge) {
+    studioMemoryState = fromBridge;
+    return fromBridge;
+  }
+  try {
+    const res = await fetch(`${BRIDGE_BASE}/api/bot/jobs/${encodeURIComponent(STUDIO_STATE_JOB_ID)}`, {
+      headers: botBridgeHeaders(botToken),
+    });
+    if (res.ok) {
+      const job = await res.json().catch(() => null);
+      const fromJob = studioStateFromJobPayload(job?.payload || job);
+      if (fromJob) {
+        studioMemoryState = fromJob;
+        return fromJob;
+      }
+    }
+  } catch {
+    // keep the last in-memory copy
+  }
+  if (studioMemoryState) return mergeStudioState(studioMemoryState);
+  return defaultStudioState();
+}
+
+async function saveStudioStateForBot(botToken, actor, next, env) {
+  const service = studioServiceToken(env);
+  if (service) return saveStudioState(service, actor, next);
+
+  const state = mergeStudioState(next);
+  state.updatedAt = new Date().toISOString();
+  state.updatedBy = actor?.actor || actor?.displayName || "Command Studio";
+  studioMemoryState = state;
+  const attempts = [
+    {
+      url: `${BRIDGE_BASE}/api/bot/jobs/${encodeURIComponent(STUDIO_STATE_JOB_ID)}/status`,
+      method: "POST",
+      body: { status: "stored", payload: state, studioState: state },
+    },
+    {
+      url: `${BRIDGE_BASE}/api/bot/jobs/${encodeURIComponent(STUDIO_STATE_JOB_ID)}`,
+      method: "PATCH",
+      body: { status: "stored", event_type: STUDIO_STATE_EVENT_TYPE, payload: state },
+    },
+  ];
+  for (const attempt of attempts) {
+    try {
+      const res = await fetch(attempt.url, {
+        method: attempt.method,
+        headers: botBridgeHeaders(botToken, { "content-type": "application/json" }),
+        body: JSON.stringify(attempt.body),
+      });
+      if (res.ok) return { state, persisted: true };
+    } catch {
+      // try the next bridge write
+    }
+  }
+  return { state, persisted: false };
+}
+
+async function handleBotEdits(request, env, url, path, method) {
+  const bot = await resolveBotCallback(request);
+  if (!bot.ok) return bot.response;
+
+  if (path === "/api/bot/edits" && method === "GET") {
+    const state = await loadStudioStateForBot(bot.token, bot.payload, env);
+    const clipId = String(url.searchParams.get("clipId") || "").trim();
+    const thread = clipId ? (state.edits[clipId] || []) : state.edits;
+    return json({ thread, edits: state.edits });
+  }
+
+  const replyMatch = path.match(/^\/api\/bot\/edits\/([^/]+)\/reply$/);
+  if (replyMatch && method === "POST") {
+    const clipId = decodeURIComponent(replyMatch[1] || "").trim().slice(0, 80);
+    if (!clipId) return json({ error: "Missing clip id" }, 400);
+    const body = await request.json().catch(() => ({}));
+    const message = String(body.message || "").trim().slice(0, 2000);
+    if (!message) return json({ error: "Message is required" }, 400);
+    const senderName = String(body.senderName || body.assignedBot || "Command Studio").trim().slice(0, 80) || "Command Studio";
+    const current = await loadStudioStateForBot(bot.token, bot.payload, env);
+    const thread = Array.isArray(current.edits[clipId]) ? current.edits[clipId].slice() : [];
+    const lastTitle = [...thread].reverse().find((msg) => msg && msg.clipTitle)?.clipTitle;
+    const clipTitle = String(body.clipTitle || lastTitle || "Untitled video").trim().slice(0, 160);
+    const botMsg = {
+      id: `edit-bot-${Date.now()}-${randomHex(3)}`,
+      role: "bot",
+      clipId,
+      clipTitle,
+      senderName,
+      assignedBot: senderName,
+      message,
+      createdAt: new Date().toISOString(),
+    };
+    if (body.status) botMsg.status = String(body.status).trim().slice(0, 40);
+    if (body.statusDetail) botMsg.statusDetail = String(body.statusDetail).trim().slice(0, 160);
+    if (typeof body.progress === "number" && Number.isFinite(body.progress)) {
+      botMsg.progress = Math.max(0, Math.min(100, Math.round(body.progress)));
+    }
+    if (body.editedUrl) botMsg.editedUrl = String(body.editedUrl).trim().slice(0, 1000);
+    if (body.jobId) botMsg.jobId = String(body.jobId).trim().slice(0, 80);
+    if (Array.isArray(body.assignedBots) && body.assignedBots.length) {
+      botMsg.assignedBots = body.assignedBots.slice(0, 11).map((bot) => ({
+        name: String(bot?.name || "").trim().slice(0, 80),
+        slug: String(bot?.slug || slugifyBot(bot?.name)).trim().slice(0, 80),
+        role: String(bot?.role || "").trim().slice(0, 80),
+        status: String(bot?.status || botMsg.status || "working").trim().slice(0, 40),
+      })).filter((bot) => bot.name);
+      botMsg.parallelMode = PARALLEL_EDIT_MODE;
+    } else if (botMsg.status) {
+      botMsg.assignedBots = parallelEditBots(botMsg.status === "completed" ? "done" : botMsg.status);
+      botMsg.parallelMode = PARALLEL_EDIT_MODE;
+    }
+    thread.push(botMsg);
+    current.edits[clipId] = thread.slice(-80);
+    const saved = await saveStudioStateForBot(bot.token, { actor: senderName, displayName: senderName }, current, env);
+    if (!saved.persisted) return json({ error: "Could not persist Video Edit Chat reply", persisted: false }, 503);
+    return json({
+      thread: saved.state.edits[clipId],
+      edits: saved.state.edits,
+      message: botMsg,
+      persisted: true,
+    });
+  }
+
+  if (path === "/api/bot/edits" || replyMatch) return json({ error: "Method not allowed" }, 405);
+  return json({ error: "Not found" }, 404);
 }
 
 async function proxyToBotBridge(request, subPath) {
@@ -1490,6 +1732,9 @@ export default {
 
     try {
       // Bot-authenticated routes (everything under /api/bot/* EXCEPT /api/bot/config)
+      if (path === "/api/bot/edits" || /^\/api\/bot\/edits\/[^/]+\/reply$/.test(path)) {
+        return handleBotEdits(request, env, url, path, method);
+      }
       if (path.startsWith("/api/bot/") && path !== "/api/bot/config") {
         return proxyToBotBridge(request, path);
       }
@@ -1991,7 +2236,7 @@ export default {
             if (rawWebhook) {
               try {
                 const parsed = new URL(rawWebhook);
-                if (parsed.protocol !== "http:" && parsed.protocol !== "https://" ) {
+                if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
                   return json({ error: "Webhook URL must start with http:// or https://" }, 400);
                 }
               } catch {
@@ -2097,10 +2342,16 @@ export default {
       if (path === "/api/studio/state" && method === "GET") {
         const state = await loadStudioState(token);
         let botBridge = null;
+        let jobs = [];
         try {
           botBridge = sanitizeBotConfig(await ensureBotConnection(token));
         } catch {
           botBridge = null;
+        }
+        try {
+          jobs = await listRecentBotJobs(token, 25);
+        } catch {
+          jobs = [];
         }
         return json({
           ...state,
@@ -2108,6 +2359,7 @@ export default {
           groups: STUDIO_GROUP_LABELS,
           platforms: STUDIO_PLATFORMS,
           botBridge,
+          jobs,
           me: actor,
         });
       }
@@ -2268,7 +2520,7 @@ export default {
           ? body.platforms.map((p) => String(p).toLowerCase()).filter((p) => STUDIO_PLATFORMS.includes(p))
           : [];
         if (platforms.length === 0) return json({ error: "Select at least one platform" }, 400);
-        const caption = String(body.caption || "").trim().slice(0, 2200);
+        let caption = sanitizeStudioCaption(body.caption);
         const hashtags = String(body.hashtags || "").trim().slice(0, 500);
         const clipId = String(body.clipId || "").trim().slice(0, 80);
         const clipTitle = String(body.clipTitle || "Studio video").trim().slice(0, 160);
@@ -2295,6 +2547,7 @@ export default {
 
         const assignedBot = assignedBotForGroup(current.socials, groupId);
         const clip = await resolveClipMeta(token, clipId, clipTitle, clipUrl);
+        if (!caption) caption = autoStudioCaption({ ...clip, id: clip.id || clipId, title: clip.title || clipTitle });
         const post = {
           id: `post-${Date.now()}-${randomHex(3)}`,
           status: action === "schedule" ? "scheduled" : "queued",
