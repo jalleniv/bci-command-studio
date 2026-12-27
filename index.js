@@ -1068,7 +1068,7 @@ function mergeStudioState(raw) {
     base.socials = sanitizeSocials(raw);
   }
   base.posts = Array.isArray(raw.posts) ? raw.posts.slice(0, 200) : [];
-  base.edits = raw.edits && typeof raw.edits === "object" ? raw.edits : {};
+  base.edits = raw.edits && typeof raw.edits === "object" && !Array.isArray(raw.edits) ? raw.edits : {};
   base.updatedAt = raw.updatedAt || null;
   base.updatedBy = raw.updatedBy || null;
   return base;
@@ -1132,8 +1132,14 @@ async function readStudioStateFromBotJobs(token) {
   }
 }
 
+async function studioStateRowSaved(token) {
+  const rows = await sbRest(token, `/command_bot_jobs?id=eq.${encodeURIComponent(STUDIO_STATE_JOB_ID)}&select=id,payload&limit=1`);
+  return Boolean(rows && rows[0]);
+}
+
 async function writeStudioStateToBotJobs(token, state) {
   const statuses = ["stored", "dispatched", "failed"];
+  let lastError = "";
   for (const status of statuses) {
     const row = {
       id: STUDIO_STATE_JOB_ID,
@@ -1145,47 +1151,35 @@ async function writeStudioStateToBotJobs(token, state) {
       updated_at: state.updatedAt,
     };
     try {
-      const existing = await sbRest(token, `/command_bot_jobs?id=eq.${encodeURIComponent(STUDIO_STATE_JOB_ID)}&select=id&limit=1`);
-      if (existing && existing[0]) {
-        const patched = await sbRest(token, `/command_bot_jobs?id=eq.${encodeURIComponent(STUDIO_STATE_JOB_ID)}`, {
-          method: "PATCH",
-          headers: { Prefer: "return=representation" },
-          body: {
-            event_type: STUDIO_STATE_EVENT_TYPE,
-            status,
-            target_id: "studio-state",
-            payload: state,
-            updated_at: state.updatedAt,
-          },
-        });
-        if (Array.isArray(patched) ? patched.length > 0 : true) return true;
-      } else {
-        await sbRest(token, "/command_bot_jobs", {
-          method: "POST",
-          headers: { Prefer: "return=minimal" },
-          body: row,
-        });
-        return true;
-      }
-    } catch {
-      try {
-        await sbRest(token, `/command_bot_jobs?id=eq.${encodeURIComponent(STUDIO_STATE_JOB_ID)}`, {
-          method: "PATCH",
-          headers: { Prefer: "return=representation" },
-          body: {
-            event_type: STUDIO_STATE_EVENT_TYPE,
-            status,
-            payload: state,
-            updated_at: state.updatedAt,
-          },
-        });
-        const rows = await sbRest(token, `/command_bot_jobs?id=eq.${encodeURIComponent(STUDIO_STATE_JOB_ID)}&select=id,payload&limit=1`);
-        if (rows && rows[0]) return true;
-      } catch {
-        // try the next known job status if this value is rejected
-      }
+      const saved = await sbRest(token, "/command_bot_jobs?on_conflict=id", {
+        method: "POST",
+        headers: { Prefer: "resolution=merge-duplicates,return=representation" },
+        body: row,
+      });
+      if (Array.isArray(saved) ? saved.length > 0 : Boolean(saved)) return true;
+      if (await studioStateRowSaved(token)) return true;
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+    try {
+      const patched = await sbRest(token, `/command_bot_jobs?id=eq.${encodeURIComponent(STUDIO_STATE_JOB_ID)}`, {
+        method: "PATCH",
+        headers: { Prefer: "return=representation" },
+        body: {
+          event_type: STUDIO_STATE_EVENT_TYPE,
+          status,
+          target_id: "studio-state",
+          payload: state,
+          updated_at: state.updatedAt,
+        },
+      });
+      if (Array.isArray(patched) ? patched.length > 0 : Boolean(patched)) return true;
+      if (await studioStateRowSaved(token)) return true;
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
     }
   }
+  if (lastError) console.error("studio-state-v1 persist failed", lastError.slice(0, 240));
   return false;
 }
 
@@ -1257,6 +1251,21 @@ function normalizeEditClip(clipId, clipTitle) {
   return { clipId: id, clipTitle: title, general: id === GENERAL_EDIT_CLIP_ID };
 }
 
+function isVideoEditWork(message, clipId, extra = {}) {
+  if (extra.hasVideo || extra.videoUrl || extra.clipAttached) return true;
+  const text = String(message || "");
+  if (/\b(edit|cut|trim|crop|caption|hook|render|generate|make (a |the )?video|new video|pause|zoom|b-?roll|subtitle|thumbnail|upload)\b/i.test(text)) {
+    return true;
+  }
+  return Boolean(clipId && clipId !== GENERAL_EDIT_CLIP_ID && /\b(video|clip|cut|edit)\b/i.test(text));
+}
+
+function normalizeBotJobStatus(status) {
+  const value = String(status || "").trim().toLowerCase();
+  if (value === "working" || value === "bot_working") return "running";
+  return value;
+}
+
 async function readStudioEdits(token, actor, url) {
   const state = await loadStudioState(token);
   const clipId = String(url.searchParams.get("clipId") || "").trim();
@@ -1284,7 +1293,8 @@ async function writeStudioEdit(token, actor, request) {
   };
   thread.push(founderMsg);
 
-  const assignedBots = parallelEditBots("working");
+  const videoWork = isVideoEditWork(message, clipId, { hasVideo: Boolean(body.videoUrl || body.clipAttached) });
+  const assignedBots = parallelEditBots(videoWork ? "working" : "ready");
   let job = null;
   try {
     job = await dispatchBotEvent(token, {
@@ -1295,6 +1305,7 @@ async function writeStudioEdit(token, actor, request) {
         clipTitle,
         message,
         general,
+        videoWork,
         assignedBot: "Command Studio",
         parallelMode: PARALLEL_EDIT_MODE,
         assignedBots,
@@ -1326,23 +1337,6 @@ async function writeStudioEdit(token, actor, request) {
     // logging is best-effort
   }
 
-  const dispatched = job?.status === "dispatched";
-  const botMsg = {
-    id: `edit-ack-${Date.now()}-${randomHex(3)}`,
-    role: "bot",
-    clipId,
-    clipTitle,
-    founder: actor.displayName || actor.actor,
-    assignedBot: "All 11 Marketing Bots",
-    parallelMode: PARALLEL_EDIT_MODE,
-    assignedBots,
-    message: dispatched
-      ? `Got it. All 11 marketing bots are working in parallel on “${clipTitle}”.`
-      : `Got it. All 11 marketing bots are assigned in parallel on “${clipTitle}”. The edit job is queued for when the bot bridge is connected.`,
-    jobId: job?.id || null,
-    createdAt: new Date().toISOString(),
-  };
-  thread.push(botMsg);
   current.edits[clipId] = thread.slice(-80);
   const saved = await saveStudioState(token, actor, current);
   return json({
@@ -1350,7 +1344,8 @@ async function writeStudioEdit(token, actor, request) {
     edits: saved.state.edits,
     job,
     persisted: saved.persisted,
-    confirmation: botMsg.message,
+    awaitingReply: true,
+    videoWork,
     parallelMode: PARALLEL_EDIT_MODE,
     assignedBots,
   });
@@ -1460,26 +1455,73 @@ async function loadStudioStateForBot(botToken, bridgePayload, env) {
   return defaultStudioState();
 }
 
-async function saveStudioStateForBot(botToken, actor, next, env) {
+async function readStudioStateFromBridge(botToken) {
+  try {
+    const res = await fetch(`${BRIDGE_BASE}/api/bot/jobs/${encodeURIComponent(STUDIO_STATE_JOB_ID)}`, {
+      headers: botBridgeHeaders(botToken),
+    });
+    if (res.ok) {
+      const job = await res.json().catch(() => null);
+      const fromJob = studioStateFromJobPayload(job?.payload || job);
+      if (fromJob) return fromJob;
+    }
+  } catch {
+    // fall through to the jobs list
+  }
+  try {
+    const res = await fetch(`${BRIDGE_BASE}/api/bot/jobs`, { headers: botBridgeHeaders(botToken) });
+    if (!res.ok) return null;
+    const payload = await res.json().catch(() => null);
+    return studioStateFromBridgePayload(payload);
+  } catch {
+    return null;
+  }
+}
+
+function studioStateHasReply(state, expected) {
+  if (!expected) return Boolean(state);
+  const thread = Array.isArray(state?.edits?.[expected.clipId]) ? state.edits[expected.clipId] : [];
+  return thread.some((msg) => msg && msg.id === expected.id);
+}
+
+async function saveStudioStateForBot(botToken, actor, next, env, expectedReply) {
   const service = studioServiceToken(env);
-  if (service) return saveStudioState(service, actor, next);
+  if (service) {
+    const saved = await saveStudioState(service, actor, next);
+    if (saved.persisted) return saved;
+  }
 
   const state = mergeStudioState(next);
   state.updatedAt = new Date().toISOString();
   state.updatedBy = actor?.actor || actor?.displayName || "Command Studio";
   studioMemoryState = state;
-  const attempts = [
-    {
+
+  if (service) {
+    const tableOk = await writeStudioStateToTable(service, state);
+    if (tableOk) return { state, persisted: true };
+  }
+
+  const bridgeStatuses = ["completed", "running", "queued", "failed"];
+  const attempts = [];
+  for (const status of bridgeStatuses) {
+    attempts.push({
       url: `${BRIDGE_BASE}/api/bot/jobs/${encodeURIComponent(STUDIO_STATE_JOB_ID)}/status`,
       method: "POST",
-      body: { status: "stored", payload: state, studioState: state },
-    },
-    {
-      url: `${BRIDGE_BASE}/api/bot/jobs/${encodeURIComponent(STUDIO_STATE_JOB_ID)}`,
-      method: "PATCH",
-      body: { status: "stored", event_type: STUDIO_STATE_EVENT_TYPE, payload: state },
-    },
-  ];
+      body: { status, payload: state, studioState: state, event_type: STUDIO_STATE_EVENT_TYPE },
+    });
+    attempts.push({
+      url: `${BRIDGE_BASE}/api/bot/job-status`,
+      method: "POST",
+      body: { jobId: STUDIO_STATE_JOB_ID, status, payload: state, studioState: state },
+    });
+  }
+  attempts.push({
+    url: `${BRIDGE_BASE}/api/bot/jobs/${encodeURIComponent(STUDIO_STATE_JOB_ID)}`,
+    method: "PATCH",
+    body: { status: "completed", event_type: STUDIO_STATE_EVENT_TYPE, payload: state, studioState: state },
+  });
+
+  let lastError = "";
   for (const attempt of attempts) {
     try {
       const res = await fetch(attempt.url, {
@@ -1487,11 +1529,21 @@ async function saveStudioStateForBot(botToken, actor, next, env) {
         headers: botBridgeHeaders(botToken, { "content-type": "application/json" }),
         body: JSON.stringify(attempt.body),
       });
-      if (res.ok) return { state, persisted: true };
-    } catch {
-      // try the next bridge write
+      if (!res.ok) {
+        lastError = `bridge ${attempt.method} ${res.status}`;
+        continue;
+      }
+      if (!expectedReply) return { state, persisted: true };
+      const fromBridge = await readStudioStateFromBridge(botToken);
+      if (!fromBridge || studioStateHasReply(fromBridge, expectedReply)) {
+        return { state, persisted: true };
+      }
+      lastError = "bridge write returned ok but studio-state-v1 did not contain the reply";
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
     }
   }
+  if (lastError) console.error("bot studio-state persist failed", lastError.slice(0, 240));
   return { state, persisted: false };
 }
 
@@ -1521,7 +1573,9 @@ async function handleBotEdits(request, env, url, path, method) {
     const current = await loadStudioStateForBot(bot.token, bot.payload, env);
     const thread = Array.isArray(current.edits[clipId]) ? current.edits[clipId].slice() : [];
     const lastTitle = [...thread].reverse().find((msg) => msg && msg.clipTitle)?.clipTitle;
-    const clipTitle = String(body.clipTitle || lastTitle || "Untitled video").trim().slice(0, 160);
+    const clipTitle = String(
+      body.clipTitle || lastTitle || (clipId === GENERAL_EDIT_CLIP_ID ? GENERAL_EDIT_CLIP_TITLE : "Untitled video"),
+    ).trim().slice(0, 160);
     const botMsg = {
       id: `edit-bot-${Date.now()}-${randomHex(3)}`,
       role: "bot",
@@ -1558,9 +1612,16 @@ async function handleBotEdits(request, env, url, path, method) {
     }
     thread.push(botMsg);
     current.edits[clipId] = thread.slice(-80);
-    const saved = await saveStudioStateForBot(bot.token, { actor: senderName, displayName: senderName }, current, env);
+    const saved = await saveStudioStateForBot(
+      bot.token,
+      { actor: senderName, displayName: senderName },
+      current,
+      env,
+      { clipId, id: botMsg.id },
+    );
     if (!saved.persisted) return json({ error: "Could not persist Video Edit Chat reply", persisted: false }, 503);
     return json({
+      ok: true,
       thread: saved.state.edits[clipId],
       edits: saved.state.edits,
       message: botMsg,
@@ -1589,6 +1650,56 @@ async function proxyToBotBridge(request, subPath) {
     init.body = request.body;
   }
   return fetch(target, init);
+}
+
+async function handleBotJobStatus(request) {
+  const bot = await resolveBotCallback(request);
+  if (!bot.ok) return bot.response;
+  const body = await request.json().catch(() => ({}));
+  const mapped = normalizeBotJobStatus(body.status);
+  const allowed = new Set(["queued", "running", "completed", "failed"]);
+  if (!allowed.has(mapped)) return json({ error: "Invalid status" }, 400);
+  const nextBody = { ...body, status: mapped };
+  const jobId = String(body.jobId || body.id || "").trim();
+  const paths = jobId
+    ? [`/api/bot/jobs/${encodeURIComponent(jobId)}/status`, "/api/bot/job-status"]
+    : ["/api/bot/job-status"];
+  let last = null;
+  for (const subPath of paths) {
+    const res = await fetch(`${BRIDGE_BASE}${subPath}`, {
+      method: "POST",
+      headers: botBridgeHeaders(bot.token, { "content-type": "application/json" }),
+      body: JSON.stringify(nextBody),
+    });
+    last = res;
+    if (res.ok) {
+      const payload = await res.json().catch(() => ({ ok: true, status: mapped }));
+      return json({ ok: true, status: mapped, ...(payload && typeof payload === "object" ? payload : {}) });
+    }
+    if (res.status === 401 || res.status === 403) {
+      const payload = await res.json().catch(() => ({ error: "Unauthorized bot token" }));
+      return json({ error: payload.error || "Unauthorized bot token" }, res.status);
+    }
+  }
+  const payload = last ? await last.json().catch(() => ({})) : {};
+  return json({ error: payload.error || "Could not update job status", status: mapped }, last?.status || 502);
+}
+
+async function proxyBotJobStatus(request, subPath) {
+  if (request.method.toUpperCase() !== "POST") return proxyToBotBridge(request, subPath);
+  const body = await request.json().catch(() => ({}));
+  const mapped = normalizeBotJobStatus(body.status);
+  const headers = new Headers();
+  for (const name of ["x-studio-bot-token", "authorization", "content-type"]) {
+    const v = request.headers.get(name);
+    if (v) headers.set(name, v);
+  }
+  if (!headers.has("content-type")) headers.set("content-type", "application/json");
+  return fetch(`${BRIDGE_BASE}${subPath}`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ...body, status: mapped || body.status }),
+  });
 }
 
 
@@ -1744,6 +1855,12 @@ export default {
       // Bot-authenticated routes (everything under /api/bot/* EXCEPT /api/bot/config)
       if (path === "/api/bot/edits" || /^\/api\/bot\/edits\/[^/]+\/reply$/.test(path)) {
         return handleBotEdits(request, env, url, path, method);
+      }
+      if (path === "/api/bot/job-status") {
+        return handleBotJobStatus(request);
+      }
+      if (/^\/api\/bot\/jobs\/[^/]+\/status$/.test(path)) {
+        return proxyBotJobStatus(request, path);
       }
       if (path.startsWith("/api/bot/") && path !== "/api/bot/config") {
         return proxyToBotBridge(request, path);
