@@ -1,0 +1,27 @@
+# Workers Static Assets serves matching files before the Worker runs, so these
+# rules are what actually set Cache-Control on HTML/JS/CSS. Detach the default
+# `public, max-age=0, must-revalidate` first so Cache-Control is not joined.
+
+/
+  ! Cache-Control
+  Cache-Control: no-store, no-cache, must-revalidate
+  Pragma: no-cache
+  Expires: 0
+
+/index.html
+  ! Cache-Control
+  Cache-Control: no-store, no-cache, must-revalidate
+  Pragma: no-cache
+  Expires: 0
+
+/*.js
+  ! Cache-Control
+  Cache-Control: no-cache, must-revalidate
+
+/*.mjs
+  ! Cache-Control
+  Cache-Control: no-cache, must-revalidate
+
+/*.css
+  ! Cache-Control
+  Cache-Control: no-cache, must-revalidate
