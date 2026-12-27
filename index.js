@@ -1292,6 +1292,51 @@ function normalizeEditClip(clipId, clipTitle) {
   return { clipId: id, clipTitle: title, general: id === GENERAL_EDIT_CLIP_ID };
 }
 
+function clipSlugFromTitle(title) {
+  return String(title || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 60) || "clip";
+}
+
+function matchLibraryClipByRef(library, clipId, clipTitle) {
+  const list = Array.isArray(library) ? library : [];
+  const id = String(clipId || "").trim();
+  const title = String(clipTitle || "").trim();
+  if (id && id !== GENERAL_EDIT_CLIP_ID) {
+    const byId = list.find((clip) => String(clip?.id || "") === id);
+    if (byId) return byId;
+  }
+  if (title) {
+    const byTitle = list.find((clip) => String(clip?.title || "").trim() === title);
+    if (byTitle) return byTitle;
+  }
+  if (id) {
+    const bySlug = list.find((clip) => clipSlugFromTitle(clip?.title) === id);
+    if (bySlug) return bySlug;
+  }
+  return null;
+}
+
+function signedUploadUrlFromPayload(signed) {
+  const raw = String(signed?.url || signed?.signedUrl || signed?.signedURL || "").trim();
+  if (!raw) return "";
+  if (raw.startsWith("http")) return raw;
+  if (raw.startsWith("/storage/v1/")) return SUPABASE_URL + raw;
+  if (raw.startsWith("/")) return SUPABASE_URL + "/storage/v1" + raw;
+  return `${SUPABASE_URL}/storage/v1/${raw.replace(/^\/+/, "")}`;
+}
+
+function mimeFromUpload(mime, filename) {
+  const type = String(mime || "").toLowerCase().trim();
+  if (ALLOWED_MIME.has(type)) return type;
+  const name = String(filename || "").toLowerCase();
+  if (name.endsWith(".mp4")) return "video/mp4";
+  if (name.endsWith(".webm")) return "video/webm";
+  if (name.endsWith(".mov") || name.endsWith(".qt")) return "video/quicktime";
+  if (name.endsWith(".jpg") || name.endsWith(".jpeg")) return "image/jpeg";
+  if (name.endsWith(".png")) return "image/png";
+  if (name.endsWith(".webp")) return "image/webp";
+  return type;
+}
+
 const STUDIO_CHAT_MODELS = [
   "@cf/zai-org/glm-4.7-flash",
   "@cf/google/gemma-4-26b-a4b-it",
@@ -1529,7 +1574,7 @@ async function loadChatLibrary(token) {
   try {
     const rows = await sbRest(
       token,
-      "/command_clips?select=id,title,caption,folder,status,mime,storage_path,render_path,auto_sorted_reason,created_at&order=created_at.desc",
+      "/command_clips?select=id,title,filename,caption,folder,status,mime,storage_path,render_path,auto_sorted_reason,created_at&order=created_at.desc",
     );
     return Array.isArray(rows) ? rows : [];
   } catch {
@@ -1585,7 +1630,7 @@ async function readStudioEdits(token, actor, url) {
 async function writeStudioEdit(token, actor, request, env, ctx) {
   const started = Date.now();
   const body = await request.json().catch(() => ({}));
-  const { clipId, clipTitle, general } = normalizeEditClip(body.clipId, body.clipTitle);
+  const normalized = normalizeEditClip(body.clipId, body.clipTitle);
   const message = String(body.message || "").trim().slice(0, 2000);
   if (!message) return json({ error: "Type what you want changed" }, 400);
 
@@ -1597,6 +1642,17 @@ async function writeStudioEdit(token, actor, request, env, ctx) {
     loadStudioState(token),
     loadChatLibrary(token),
   ]);
+  const libraryClip = normalized.general ? null : matchLibraryClipByRef(library, normalized.clipId, normalized.clipTitle);
+  const clipId = libraryClip?.id || normalized.clipId;
+  const clipTitle = libraryClip?.title || normalized.clipTitle;
+  const general = clipId === GENERAL_EDIT_CLIP_ID;
+  if (clipId !== normalized.clipId && Array.isArray(current.edits[normalized.clipId]) && !(current.edits[clipId] || []).length) {
+    current.edits[clipId] = current.edits[normalized.clipId].slice();
+  }
+  const titleSlug = clipSlugFromTitle(clipTitle);
+  if (titleSlug && titleSlug !== clipId && Array.isArray(current.edits[titleSlug]) && !(current.edits[clipId] || []).length) {
+    current.edits[clipId] = current.edits[titleSlug].slice();
+  }
   const thread = Array.isArray(current.edits[clipId]) ? current.edits[clipId].slice() : [];
   const founderMsg = {
     id: `edit-${Date.now()}-${randomHex(3)}`,
@@ -1658,15 +1714,24 @@ async function writeStudioEdit(token, actor, request, env, ctx) {
   const saved = await saveStudioState(token, actor, current);
 
   if (videoWork) {
+    const signedClip = libraryClip ? await signChatClip(token, libraryClip) : null;
+    const origin = new URL(request.url).origin;
+    const downloadUrl = signedClip?.videoUrl
+      || (libraryClip ? `${origin}/api/bot/clips/${encodeURIComponent(libraryClip.id)}/file` : "");
     scheduleBackground(ctx, () => dispatchBotEvent(token, {
       eventType: "clip.edit_request",
       targetId: clipId,
       metadata: {
         clipId,
         clipTitle,
+        filename: libraryClip?.filename || body.filename || "",
+        downloadUrl,
+        rawUrl: signedClip?.videoUrl || downloadUrl,
         message,
+        prompt: message,
         general,
         videoWork: true,
+        rawUpload,
         initialAckPosted: true,
         fastPath: false,
         assignedBot: "Command Studio",
@@ -2063,7 +2128,18 @@ async function readClipRow(token, clipId) {
 }
 
 async function resolveBotClipFileId(token, clipId, env) {
-  if (clipId !== GENERAL_EDIT_CLIP_ID) return clipId;
+  if (clipId !== GENERAL_EDIT_CLIP_ID) {
+    const direct = await readClipRow(token, clipId);
+    if (direct) return clipId;
+    try {
+      const rows = await sbRest(token, "/command_clips?select=id,title&order=created_at.desc");
+      const match = (Array.isArray(rows) ? rows : []).find((clip) => clipSlugFromTitle(clip?.title) === clipId);
+      if (match?.id) return match.id;
+    } catch {
+      // keep the requested id when lookup fails
+    }
+    return clipId;
+  }
   const state = await loadStudioStateForBot("", null, env).catch(() => null);
   const thread = Array.isArray(state?.edits?.[GENERAL_EDIT_CLIP_ID]) ? state.edits[GENERAL_EDIT_CLIP_ID] : [];
   const latest = [...thread].reverse().find((msg) => msg && (msg.videoClipId || msg.clipId) && msg.videoClipId !== GENERAL_EDIT_CLIP_ID);
@@ -2125,7 +2201,7 @@ async function handleBotClipRender(request, env, clipId) {
   const form = await request.formData().catch(() => null);
   const file = form && (form.get("file") || form.get("video") || form.get("mp4"));
   if (!file || typeof file.arrayBuffer !== "function") return json({ error: "Upload the finished MP4 as form field file" }, 400);
-  const mime = String(file.type || "video/mp4").toLowerCase() || "video/mp4";
+  const mime = mimeFromUpload(file.type || "video/mp4", file.name || `${clipId}.mp4`);
   if (!ALLOWED_MIME.has(mime) || !mime.startsWith("video/")) return json({ error: "Render upload must be MP4, WebM, or MOV" }, 400);
   const bytes = new Uint8Array(await file.arrayBuffer());
   if (!bytes.byteLength) return json({ error: "Render file is empty" }, 400);
@@ -2134,8 +2210,11 @@ async function handleBotClipRender(request, env, clipId) {
   const requestedId = String(clipId || "").trim().slice(0, 80);
   if (!requestedId || !/^[a-zA-Z0-9._-]+$/.test(requestedId)) return json({ error: "Invalid clip id" }, 400);
 
-  const existing = requestedId === GENERAL_EDIT_CLIP_ID ? null : await readClipRow(token, requestedId);
-  const nextId = existing ? existing.id : (requestedId === GENERAL_EDIT_CLIP_ID ? `gen-${Date.now()}-${randomHex(3)}` : requestedId);
+  const resolvedId = requestedId === GENERAL_EDIT_CLIP_ID
+    ? requestedId
+    : ((await resolveBotClipFileId(token, requestedId, env)) || requestedId);
+  const existing = resolvedId === GENERAL_EDIT_CLIP_ID ? null : await readClipRow(token, resolvedId);
+  const nextId = existing ? existing.id : (requestedId === GENERAL_EDIT_CLIP_ID ? `gen-${Date.now()}-${randomHex(3)}` : resolvedId);
   const renderPath = `renders/${nextId}.${extForMime(mime)}`;
   await uploadStorageObject(token, renderPath, bytes, mime);
 
@@ -2187,10 +2266,13 @@ async function handleBotClipRender(request, env, clipId) {
   const videoUrl = signed.get(renderPath) || "";
   if (!videoUrl) return json({ error: "Rendered file stored but could not sign a playable URL" }, 500);
 
-  const threadId = requestedId === GENERAL_EDIT_CLIP_ID ? GENERAL_EDIT_CLIP_ID : requestedId;
+  const threadId = requestedId === GENERAL_EDIT_CLIP_ID ? GENERAL_EDIT_CLIP_ID : nextId;
   let thread = [];
   try {
     thread = await attachRenderedClipToChat(bot, env, threadId, { id: nextId, title, caption }, videoUrl);
+    if (requestedId !== threadId && requestedId !== GENERAL_EDIT_CLIP_ID) {
+      await attachRenderedClipToChat(bot, env, requestedId, { id: nextId, title, caption }, videoUrl);
+    }
   } catch {
     thread = [];
   }
@@ -2522,7 +2604,7 @@ export default {
       // Direct signed upload URL for clips up to 50 MB (Supabase Free Storage limit)
       if (method === "POST" && path === "/api/clips/upload-url") {
         const body = await request.json().catch(() => ({}));
-        const mime = String(body.mime || "video/mp4");
+        const mime = mimeFromUpload(body.mime, body.filename);
         const sizeBytes = Number(body.sizeBytes || 0);
         const folder = String(body.folder || "Shop B-Roll");
         if (!ALLOWED_MIME.has(mime)) return json({ error: "Use MP4, WebM, MOV, JPEG, PNG, or WebP" }, 400);
@@ -2548,9 +2630,8 @@ export default {
           return json({ error: `Could not sign upload URL: ${txt.slice(0, 140)}` }, 500);
         }
         const signed = await signRes.json();
-        const uploadUrl = signed.url?.startsWith("http")
-          ? signed.url
-          : `${SUPABASE_URL}/storage/v1${signed.url}`;
+        const uploadUrl = signedUploadUrlFromPayload(signed);
+        if (!uploadUrl) return json({ error: "Could not sign upload URL" }, 500);
         return json({ clipId, storagePath, uploadUrl, token: signed.token });
       }
 
@@ -2560,13 +2641,17 @@ export default {
         const clipId = String(body.clipId || "").trim();
         const storagePath = String(body.storagePath || "").trim();
         const filename = String(body.filename || "clip.mp4").slice(0, 180);
-        const mime = String(body.mime || "video/mp4");
+        const mime = mimeFromUpload(body.mime, filename);
         const sizeBytes = Number(body.sizeBytes || 0);
         const folder = String(body.folder || "Shop B-Roll");
         const title = String(body.title || filename.replace(/\.[^.]+$/, "")).trim().slice(0, 120) || "Uploaded clip";
 
         if (!/^[a-zA-Z0-9._-]+$/.test(clipId) || !storagePath.startsWith("raw/")) {
           return json({ error: "Invalid clipId or storagePath" }, 400);
+        }
+        if (!ALLOWED_MIME.has(mime)) return json({ error: "Use MP4, WebM, MOV, JPEG, PNG, or WebP" }, 400);
+        if (!Number.isFinite(sizeBytes) || sizeBytes <= 0 || sizeBytes > MAX_UPLOAD_BYTES) {
+          return json({ error: "File must be between 1 byte and 50 MB" }, 400);
         }
         if (!FOLDERS.has(folder)) return json({ error: "Unknown folder" }, 400);
 
@@ -2631,6 +2716,9 @@ export default {
           },
         });
 
+        const signedRaw = await signStorageUrls(token, [storagePath], 3600);
+        const downloadUrl = signedRaw.get(storagePath)
+          || `${new URL(request.url).origin}/api/bot/clips/${encodeURIComponent(clipId)}/file`;
         const job = await dispatchBotEvent(token, {
           eventType: "clip.ingest",
           targetId: clipId,
@@ -2640,6 +2728,9 @@ export default {
             filename,
             mime,
             sizeBytes,
+            downloadUrl,
+            rawUrl: downloadUrl,
+            founder: actor.displayName || actor.actor,
             initialFolder: folder,
             durationSec: body.durationSec ?? null,
             width: body.width ?? null,
@@ -3334,11 +3425,14 @@ export default {
 export {
   classifyStudioChatIntent,
   matchLibraryClip,
+  matchLibraryClipByRef,
   fallbackStudioChatReply,
   sanitizeStudioChatReply,
   isVideoEditWork,
   writeStudioEdit,
   handleBotClipRender,
   handleBotClipFile,
+  signedUploadUrlFromPayload,
+  mimeFromUpload,
 };
 
