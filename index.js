@@ -401,7 +401,8 @@ function buildRoutinePrompt(conn) {
     `   - Reply in the same Video Edit Chat thread so all three founders see it:`,
     `     POST ${base}/api/bot/edits/<targetId>/reply`,
     `     Headers: X-Studio-Bot-Token: ${conn.callback_token}, Content-Type: application/json`,
-    `     Body: { "message": "...", "clipTitle": "...", "status": "completed", "editedUrl": "...", "jobId": "<jobId>", "senderName": "Command Studio", "assignedBot": "Command Studio" }`,
+    `     Body: { "message": "...", "clipTitle": "...", "status": "completed", "editedUrl": "...", "videoUrl": "...", "clipId": "<clipId>", "caption": "...", "jobId": "<jobId>", "senderName": "Command Studio", "assignedBot": "Command Studio" }`,
+    `     Optional videoUrl / clipId / caption attach a playable video card in the bot reply bubble.`,
     ``,
     `If any step fails, report it via POST ${base}/api/bot/jobs/<jobId>/status with { "status": "failed", "error": "<short reason>" }.`,
   ].join("\n");
@@ -1510,7 +1511,11 @@ async function handleBotEdits(request, env, url, path, method) {
     const clipId = decodeURIComponent(replyMatch[1] || "").trim().slice(0, 80);
     if (!clipId) return json({ error: "Missing clip id" }, 400);
     const body = await request.json().catch(() => ({}));
-    const message = String(body.message || "").trim().slice(0, 2000);
+    const videoUrl = String(body.videoUrl || body.editedUrl || "").trim().slice(0, 1000);
+    const videoClipId = String(body.clipId || "").trim().slice(0, 80);
+    const caption = String(body.caption || "").trim().slice(0, 2200);
+    let message = String(body.message || "").trim().slice(0, 2000);
+    if (!message && (videoUrl || videoClipId)) message = caption || "Here's the video.";
     if (!message) return json({ error: "Message is required" }, 400);
     const senderName = String(body.senderName || body.assignedBot || "Command Studio").trim().slice(0, 80) || "Command Studio";
     const current = await loadStudioStateForBot(bot.token, bot.payload, env);
@@ -1532,7 +1537,12 @@ async function handleBotEdits(request, env, url, path, method) {
     if (typeof body.progress === "number" && Number.isFinite(body.progress)) {
       botMsg.progress = Math.max(0, Math.min(100, Math.round(body.progress)));
     }
-    if (body.editedUrl) botMsg.editedUrl = String(body.editedUrl).trim().slice(0, 1000);
+    if (videoUrl) {
+      botMsg.videoUrl = videoUrl;
+      botMsg.editedUrl = videoUrl;
+    }
+    if (videoClipId) botMsg.videoClipId = videoClipId;
+    if (caption) botMsg.caption = caption;
     if (body.jobId) botMsg.jobId = String(body.jobId).trim().slice(0, 80);
     if (Array.isArray(body.assignedBots) && body.assignedBots.length) {
       botMsg.assignedBots = body.assignedBots.slice(0, 11).map((bot) => ({
