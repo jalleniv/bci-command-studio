@@ -29,6 +29,20 @@
   ];
   const MARKETING_BOT_NAMES = new Set(FALLBACK_BOTS.map((name) => name.toLowerCase()));
   const MARKETING_BOT_SLUGS = new Set(FALLBACK_BOTS.map((name) => slugifyBotName(name)));
+  const MARKETING_BOT_LANES = {
+    "Head of Marketing": "Campaign & priority lead",
+    "Brand Strategist": "Brand voice & positioning",
+    "Content Strategist": "Hook, pacing & virality brief",
+    "Content Creator": "Script, captions & copy",
+    "Creative Designer": "Cuts, zooms, audio & render",
+    "Social Media Manager": "Platform formatting & publish prep",
+    "Content Research Analyst": "Audience & proof insights",
+    "Trend Scout": "Trend format & retention mechanics",
+    "Paid Ads Manager": "Paid hook & ad-readiness",
+    "Personal Brand": "Founder voice & image",
+    "Customer Proof Desk": "Claims & compliance check",
+  };
+  const PARALLEL_EDIT_MODE = "all_11_bots";
   const LS_SOCIALS = "bci.studio.socials";
   const LS_POSTS = "bci.studio.posts";
   const LS_EDITS = "bci.studio.edits";
@@ -337,6 +351,38 @@
   }
   function selectedChatClip() {
     return chatClips().find((clip) => clip.id === state.chatClipId) || null;
+  }
+  function parallelEditBots(status) {
+    return FALLBACK_BOTS.map((name) => ({
+      name,
+      slug: slugifyBotName(name),
+      role: MARKETING_BOT_LANES[name] || "Marketing lane",
+      status: status || "ready",
+    }));
+  }
+  function assignedBotsForThread(thread) {
+    const lastBot = [...(thread || [])].reverse().find((msg) => msg && msg.role === "bot" && Array.isArray(msg.assignedBots) && msg.assignedBots.length);
+    if (lastBot) return lastBot.assignedBots;
+    const working = (thread || []).some((msg) => msg && (msg.role === "founder" || msg.parallelMode === PARALLEL_EDIT_MODE));
+    return parallelEditBots(working ? "working" : "ready");
+  }
+  function botLaneChipsHtml(bots) {
+    return `<div class="studio-ops-bot-lanes">${(bots || []).map((bot) => `<span class="studio-ops-bot-lane" title="${escapeAttr((bot.role || "") + " · " + (bot.status || "working"))}">
+      <strong>${escapeHtml(bot.name || "")}</strong>
+      <em>${escapeHtml(bot.role || "")}</em>
+      <i>${escapeHtml(bot.status || "working")}</i>
+    </span>`).join("")}</div>`;
+  }
+  function parallelBotsBarHtml(thread) {
+    const bots = assignedBotsForThread(thread);
+    const working = bots.some((bot) => String(bot.status || "").toLowerCase() === "working");
+    return `<div class="studio-ops-parallel-bots" id="studio-ops-parallel-bots">
+      <div class="studio-ops-parallel-head">
+        <strong>All 11 Marketing Bots — Working in Parallel</strong>
+        <span class="meta">${working ? "Every lane is on this video now." : "Send a prompt and every lane starts at once."}</span>
+      </div>
+      ${botLaneChipsHtml(bots)}
+    </div>`;
   }
   function clipStatusLabel(clip) {
     if (!clip || clip.id === GENERAL_CLIP_ID) return "";
@@ -770,6 +816,7 @@
       state.uploadBusy ? "1" : "0",
       clipStatusLabel(selectedChatClip()),
       clipPreviewUrl(selectedChatClip()),
+      assignedBotsForThread(state.edits[state.chatClipId] || []).map((bot) => bot.status).join(","),
     ].join("|");
     if (host.dataset.view === state.view && host.dataset.sig === signature && host.innerHTML) return;
     const draftEl = host.querySelector("#studio-ops-chat-input");
@@ -1300,7 +1347,7 @@
     const thread = state.edits[state.chatClipId] || [];
     const bubbles = thread.length
       ? thread.map(bubbleHtml).join("")
-      : `<div class="studio-ops-bubble bot">Hi ${escapeHtml(founderName())}. Tell me how you want ${escapeHtml(state.chatClipTitle)} to look, or anything you want switched.<span class="meta">Creative Designer</span></div>`;
+      : `<div class="studio-ops-bubble bot">Hi ${escapeHtml(founderName())}. Tell me how you want ${escapeHtml(state.chatClipTitle)} to look, or anything you want switched. All 11 marketing bots will work on it in parallel.<span class="meta">All 11 Marketing Bots</span></div>`;
     return `<div class="panel studio-ops-chat studio-ops-chat-view" id="studio-ops-chat-drop">
       <div class="studio-ops-chat-head">
         <div>
@@ -1312,6 +1359,7 @@
         </label>
       </div>
       ${clipBarHtml()}
+      ${parallelBotsBarHtml(thread)}
       <div class="studio-ops-thread" id="studio-ops-thread">${bubbles}</div>
       <div class="studio-ops-chat-chips" aria-hidden="true">
         ${CHAT_CHIPS.map((chip) => `<button type="button" class="studio-ops-chip" data-chip="${escapeAttr(chip)}">${escapeHtml(chip)}</button>`).join("")}
@@ -1332,9 +1380,10 @@
 
   function bubbleHtml(msg) {
     const role = msg.role === "founder" ? "founder" : "bot";
-    const who = role === "founder" ? (msg.founder || founderName()) : (msg.assignedBot || "Creative Designer");
+    const who = role === "founder" ? (msg.founder || founderName()) : (msg.assignedBot || "All 11 Marketing Bots");
     const when = formatChatTime(msg.createdAt);
-    return `<div class="studio-ops-bubble ${role}">${escapeHtml(msg.message || "")}<span class="meta">${escapeHtml(who)}${when ? " · " + escapeHtml(when) : ""}</span></div>`;
+    const lanes = role === "bot" ? botLaneChipsHtml(Array.isArray(msg.assignedBots) && msg.assignedBots.length ? msg.assignedBots : parallelEditBots("working")) : "";
+    return `<div class="studio-ops-bubble ${role}">${escapeHtml(msg.message || "")}${lanes}<span class="meta">${escapeHtml(who)}${when ? " · " + escapeHtml(when) : ""}</span></div>`;
   }
 
   function bindChat(host) {
@@ -1571,8 +1620,10 @@
     thread.push({ role: "founder", founder: founderName(), message, clipId, clipTitle, createdAt: new Date().toISOString() });
     thread.push({
       role: "bot",
-      assignedBot: "Creative Designer",
-      message: "Got it. Logging this for Creative Designer on “" + clipTitle + "”…",
+      assignedBot: "All 11 Marketing Bots",
+      parallelMode: PARALLEL_EDIT_MODE,
+      assignedBots: parallelEditBots("working"),
+      message: "Got it. All 11 marketing bots are working in parallel on “" + clipTitle + "”…",
       createdAt: new Date().toISOString(),
     });
     state.edits[clipId] = thread;
@@ -1599,7 +1650,9 @@
       } else {
         thread[thread.length - 1] = {
           role: "bot",
-          assignedBot: "Creative Designer",
+          assignedBot: "All 11 Marketing Bots",
+          parallelMode: PARALLEL_EDIT_MODE,
+          assignedBots: Array.isArray(data.assignedBots) ? data.assignedBots : parallelEditBots("working"),
           message: data.confirmation || "Logged your edit request.",
           createdAt: new Date().toISOString(),
         };
@@ -1609,8 +1662,10 @@
     } catch {
       thread[thread.length - 1] = {
         role: "bot",
-        assignedBot: "Creative Designer",
-        message: "Logged on this device for " + clipTitle + ". The studio will sync this edit request when the connection is back.",
+        assignedBot: "All 11 Marketing Bots",
+        parallelMode: PARALLEL_EDIT_MODE,
+        assignedBots: parallelEditBots("working"),
+        message: "Logged on this device for " + clipTitle + ". All 11 marketing bots will sync this edit request when the connection is back.",
         createdAt: new Date().toISOString(),
       };
       state.edits[clipId] = thread;

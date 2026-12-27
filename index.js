@@ -27,6 +27,20 @@ const ACTIVE_BOTS = [
 ];
 const MARKETING_BOT_SLUGS = new Set(ACTIVE_BOTS.map((name) => slugifyBot(name)));
 const MARKETING_BOT_NAMES = new Set(ACTIVE_BOTS.map((name) => name.toLowerCase()));
+const MARKETING_BOT_LANES = {
+  "Head of Marketing": "Campaign & priority lead",
+  "Brand Strategist": "Brand voice & positioning",
+  "Content Strategist": "Hook, pacing & virality brief",
+  "Content Creator": "Script, captions & copy",
+  "Creative Designer": "Cuts, zooms, audio & render",
+  "Social Media Manager": "Platform formatting & publish prep",
+  "Content Research Analyst": "Audience & proof insights",
+  "Trend Scout": "Trend format & retention mechanics",
+  "Paid Ads Manager": "Paid hook & ad-readiness",
+  "Personal Brand": "Founder voice & image",
+  "Customer Proof Desk": "Claims & compliance check",
+};
+const PARALLEL_EDIT_MODE = "all_11_bots";
 const FOUNDER_NAMES = {
   "milnersamuel40@gmail.com": "Samuel Milner",
   "jalleniv15@gmail.com": "Joe Allen IV",
@@ -55,6 +69,15 @@ function isMarketingBot(bot) {
   const name = String(bot?.name ?? "").trim();
   const slug = String(bot?.slug ?? slugifyBot(name)).trim();
   return MARKETING_BOT_NAMES.has(name.toLowerCase()) || MARKETING_BOT_SLUGS.has(slug);
+}
+
+function parallelEditBots(status = "working") {
+  return ACTIVE_BOTS.map((name) => ({
+    name,
+    slug: slugifyBot(name),
+    role: MARKETING_BOT_LANES[name] || "Marketing lane",
+    status,
+  }));
 }
 
 function marketingBotRoster(bots) {
@@ -432,6 +455,8 @@ async function dispatchBotEvent(token, input) {
     metadata: input.metadata ?? {},
     timestamp: new Date().toISOString(),
   };
+  if (input.parallelMode) payload.parallelMode = input.parallelMode;
+  if (Array.isArray(input.assignedBots)) payload.assignedBots = input.assignedBots;
 
   await sbRest(token, "/command_bot_jobs", {
     method: "POST",
@@ -1223,6 +1248,7 @@ async function writeStudioEdit(token, actor, request) {
   };
   thread.push(founderMsg);
 
+  const assignedBots = parallelEditBots("working");
   let job = null;
   try {
     job = await dispatchBotEvent(token, {
@@ -1234,10 +1260,14 @@ async function writeStudioEdit(token, actor, request) {
         message,
         general,
         assignedBot: "Creative Designer",
+        parallelMode: PARALLEL_EDIT_MODE,
+        assignedBots,
         founder: actor.displayName || actor.actor,
         email: actor.email,
         requestedBy: actor.actor,
       },
+      parallelMode: PARALLEL_EDIT_MODE,
+      assignedBots,
       createdBy: actor.actor,
       forceDispatch: true,
     });
@@ -1249,7 +1279,7 @@ async function writeStudioEdit(token, actor, request) {
     await recordOutcome(token, {
       botSlug: "creative-designer",
       actionType: "video-edit-request",
-      summary: `${actor.displayName || actor.actor} asked Creative Designer to edit ${clipTitle}`,
+      summary: `${actor.displayName || actor.actor} asked all 11 marketing bots to edit ${clipTitle}`,
       score: 7,
       category: "correction",
       feedback: message.slice(0, 500),
@@ -1267,10 +1297,12 @@ async function writeStudioEdit(token, actor, request) {
     clipId,
     clipTitle,
     founder: actor.displayName || actor.actor,
-    assignedBot: "Creative Designer",
+    assignedBot: "All 11 Marketing Bots",
+    parallelMode: PARALLEL_EDIT_MODE,
+    assignedBots,
     message: dispatched
-      ? `Got it. I logged this for Creative Designer on “${clipTitle}” and queued the edit.`
-      : `Got it. I logged this for Creative Designer on “${clipTitle}”. The edit job is queued for when the bot bridge is connected.`,
+      ? `Got it. All 11 marketing bots are working in parallel on “${clipTitle}”.`
+      : `Got it. All 11 marketing bots are assigned in parallel on “${clipTitle}”. The edit job is queued for when the bot bridge is connected.`,
     jobId: job?.id || null,
     createdAt: new Date().toISOString(),
   };
@@ -1283,6 +1315,8 @@ async function writeStudioEdit(token, actor, request) {
     job,
     persisted: saved.persisted,
     confirmation: botMsg.message,
+    parallelMode: PARALLEL_EDIT_MODE,
+    assignedBots,
   });
 }
 
