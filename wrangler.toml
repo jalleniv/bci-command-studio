@@ -6,6 +6,11 @@ compatibility_date = "2026-12-01"
 directory = "./public"
 binding = "ASSETS"
 
+# Native Workers AI chat brain. No external API key. Local wrangler falls back
+# if the binding is unavailable.
+[ai]
+binding = "AI"
+
 # Workers Builds runs `wrangler preview` on pull-request branches.
 # The block can be empty; production still uses the top-level settings above.
 [previews]
