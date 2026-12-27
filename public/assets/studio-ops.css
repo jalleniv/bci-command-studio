@@ -1,0 +1,37 @@
+/* Additive studio ops: socials, edit chat, post/schedule. Uses the live teal/amber tokens. */
+.studio-ops-nav-label{margin:10px 0 4px;font-family:var(--font-display),Archivo,sans-serif;font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--gold)}
+.stage.studio-ops-open > :not(#studio-ops-panel){display:none!important}
+#studio-ops-panel{display:grid;gap:12px}
+#studio-ops-chat{margin-top:0}
+.studio-ops-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.studio-ops-group{border:1px solid var(--line);background:#061c2280;border-radius:16px;padding:12px}
+.studio-ops-group h3{margin:0 0 8px;font-family:var(--font-display),Archivo,sans-serif;font-size:13px;letter-spacing:.06em;text-transform:uppercase;color:var(--cyan)}
+.studio-ops-platform{display:grid;grid-template-columns:92px minmax(0,1fr) minmax(0,1.1fr) auto;gap:6px;align-items:center;margin:6px 0}
+.studio-ops-platform span.plat-name{font-size:12px;color:var(--muted)}
+.studio-ops-status{display:inline-flex;align-items:center;gap:6px;font-size:11px;white-space:nowrap}
+.studio-ops-status i{width:8px;height:8px;border-radius:50%;background:var(--amber);display:inline-block}
+.studio-ops-status.is-on i{background:var(--cyan);box-shadow:0 0 8px var(--cyan)}
+.studio-ops-bot-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:8px;align-items:center;margin-top:10px}
+.studio-ops-bot-row .meta{margin:0}
+.studio-ops-savebar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.studio-ops-chat{display:grid;grid-template-rows:auto minmax(180px,1fr) auto;min-height:320px}
+.studio-ops-chat-head{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;align-items:center}
+.studio-ops-thread{display:flex;flex-direction:column;gap:8px;overflow:auto;max-height:280px;padding:8px 2px;margin:8px 0}
+.studio-ops-bubble{max-width:86%;padding:8px 11px;border-radius:14px;font-size:13px;line-height:1.4}
+.studio-ops-bubble.founder{align-self:flex-end;background:linear-gradient(180deg,#ffd27a,#e39a22);color:#2a1604}
+.studio-ops-bubble.bot{align-self:flex-start;background:#06242ed6;border:1px solid rgba(94,234,212,.28);color:var(--text)}
+.studio-ops-bubble .meta{display:block;margin-top:4px;font-size:10px;opacity:.75}
+.studio-ops-composer{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:6px;align-items:end}
+.studio-ops-composer textarea{min-height:44px;max-height:110px;resize:vertical}
+.studio-ops-platforms{display:flex;flex-wrap:wrap;gap:6px}
+.studio-ops-platforms label{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:var(--glass);border-radius:999px;padding:6px 10px;font-size:12px}
+.studio-ops-platforms input{width:14px;height:14px;accent-color:var(--cyan)}
+.studio-ops-post-list{display:grid;gap:8px}
+.studio-ops-post{border:1px solid var(--line);background:#061c2280;border-radius:16px;padding:10px}
+.studio-ops-post strong{display:block;font-size:13px}
+.studio-ops-empty{color:var(--muted);font-size:13px}
+@media(max-width:860px){
+  .studio-ops-grid,.studio-ops-bot-row,.studio-ops-platform{grid-template-columns:1fr}
+  .studio-ops-composer{grid-template-columns:minmax(0,1fr) auto}
+  .studio-ops-composer .amber-btn{grid-column:1 / -1}
+}
