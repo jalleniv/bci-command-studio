@@ -5,6 +5,8 @@ import {
   mimeFromUpload,
   signedUploadUrlFromPayload,
   writeStudioEdit,
+  clipFileTarget,
+  botClipFileTarget,
 } from "../index.js";
 
 const SUPABASE = "https://xtjrnvdedaltwbbvqidr.supabase.co";
@@ -113,6 +115,35 @@ describe("raw clip helpers", () => {
     assert.equal(mimeFromUpload("", "IMG_2048.MOV"), "video/quicktime");
     assert.equal(mimeFromUpload("application/octet-stream", "clip.mp4"), "video/mp4");
     assert.equal(mimeFromUpload("video/quicktime", "clip.mov"), "video/quicktime");
+  });
+
+  it("infers raw audio MIME types from empty browser MIME or filename", () => {
+    assert.equal(mimeFromUpload("", "voice.m4a"), "audio/mp4");
+    assert.equal(mimeFromUpload("audio/x-m4a", "voice.m4a"), "audio/mp4");
+    assert.equal(mimeFromUpload("application/octet-stream", "take.mp3"), "audio/mpeg");
+    assert.equal(mimeFromUpload("audio/mp3", "take.mp3"), "audio/mpeg");
+    assert.equal(mimeFromUpload("", "room.wav"), "audio/wav");
+    assert.equal(mimeFromUpload("audio/x-wav", "room.wav"), "audio/wav");
+    assert.equal(mimeFromUpload("audio/aac", "sting.aac"), "audio/aac");
+    assert.equal(mimeFromUpload("", "bed.ogg"), "audio/ogg");
+    assert.equal(mimeFromUpload("audio/webm", "note.webm"), "audio/webm");
+    assert.equal(mimeFromUpload("", "master.flac"), "audio/flac");
+    assert.equal(mimeFromUpload("video/mp4", "voice.m4a"), "audio/mp4");
+  });
+
+  it("serves storage_path for variant=raw even after a render exists", () => {
+    const clip = {
+      id: "up-shop-1",
+      storage_path: "raw/up-shop-1.mov",
+      render_path: "renders/up-shop-1.mp4",
+      thumb_path: "thumbs/up-shop-1.jpg",
+    };
+    assert.equal(clipFileTarget(clip, "file", "raw"), "raw/up-shop-1.mov");
+    assert.equal(clipFileTarget(clip, "file", null), "raw/up-shop-1.mov");
+    assert.equal(clipFileTarget(clip, "file", "rendered"), "renders/up-shop-1.mp4");
+    assert.equal(botClipFileTarget(clip, "raw"), "raw/up-shop-1.mov");
+    assert.equal(botClipFileTarget(clip, "rendered"), "renders/up-shop-1.mp4");
+    assert.equal(botClipFileTarget(clip, null), "renders/up-shop-1.mp4");
   });
 
   it("keeps photo uploads as images when the browser MIME is empty or defaulted to MP4", () => {

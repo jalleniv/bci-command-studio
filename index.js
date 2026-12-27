@@ -10,7 +10,10 @@ const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 const ALLOWED_MIME = new Set([
   "video/mp4", "video/webm", "video/quicktime",
   "image/jpeg", "image/png", "image/webp", "image/gif",
+  "audio/mp4", "audio/mpeg", "audio/wav", "audio/aac",
+  "audio/ogg", "audio/webm", "audio/flac",
 ]);
+const UPLOAD_MIME_ERROR = "Use MP4, WebM, MOV, M4A, MP3, WAV, AAC, OGG, FLAC, JPEG, PNG, GIF, or WebP";
 const FOLDERS = new Set(["Founders On-Camera", "Deal Stories", "Shop B-Roll", "Raven Demos"]);
 const ACTIVE_BOTS = [
   "Head of Marketing",
@@ -147,13 +150,40 @@ function decodeBase64(b64) {
 }
 
 function extForMime(mime) {
-  if (mime === "video/webm") return "webm";
+  if (mime === "video/webm" || mime === "audio/webm") return "webm";
   if (mime === "video/quicktime") return "mov";
   if (mime === "image/png") return "png";
   if (mime === "image/webp") return "webp";
   if (mime === "image/jpeg") return "jpg";
   if (mime === "image/gif") return "gif";
+  if (mime === "audio/mp4") return "m4a";
+  if (mime === "audio/mpeg") return "mp3";
+  if (mime === "audio/wav") return "wav";
+  if (mime === "audio/aac") return "aac";
+  if (mime === "audio/ogg") return "ogg";
+  if (mime === "audio/flac") return "flac";
   return "mp4";
+}
+
+function clipFileTarget(clip, kind, variant) {
+  if (!clip) return "";
+  if (kind === "thumb") return clip.thumb_path || "";
+  if (variant === "rendered") return clip.render_path || "";
+  if (variant === "raw") return clip.storage_path || "";
+  return clip.storage_path || "";
+}
+
+function botClipFileTarget(clip, variant) {
+  if (!clip) return "";
+  if (variant === "raw") return clip.storage_path || "";
+  if (variant === "rendered") return clip.render_path || "";
+  return clip.render_path || clip.storage_path || "";
+}
+
+function clipDownloadName(clip, targetPath, variant) {
+  const ext = String(targetPath || "").split(".").pop() || extForMime(clip && clip.mime) || "mp4";
+  const suffix = variant === "rendered" ? "-edited" : "";
+  return `${(clip && clip.id) || "clip"}${suffix}.${ext}`;
 }
 
 async function loadJwks(force = false) {
@@ -1457,6 +1487,11 @@ function canonicalUploadMime(mime) {
   const type = String(mime || "").toLowerCase().trim();
   if (type === "image/jpg" || type === "image/pjpeg") return "image/jpeg";
   if (type === "image/heif" || type === "image/heic-sequence" || type === "image/heif-sequence") return "image/heic";
+  if (type === "audio/x-m4a" || type === "audio/m4a") return "audio/mp4";
+  if (type === "audio/x-wav" || type === "audio/wave" || type === "audio/vnd.wave") return "audio/wav";
+  if (type === "audio/mp3") return "audio/mpeg";
+  if (type === "audio/x-aac") return "audio/aac";
+  if (type === "audio/x-flac") return "audio/flac";
   return type;
 }
 
@@ -1469,6 +1504,12 @@ function mimeFromFilename(filename) {
   if (name.endsWith(".png")) return "image/png";
   if (name.endsWith(".webp")) return "image/webp";
   if (name.endsWith(".gif")) return "image/gif";
+  if (name.endsWith(".m4a")) return "audio/mp4";
+  if (name.endsWith(".mp3")) return "audio/mpeg";
+  if (name.endsWith(".wav")) return "audio/wav";
+  if (name.endsWith(".aac")) return "audio/aac";
+  if (name.endsWith(".ogg") || name.endsWith(".oga")) return "audio/ogg";
+  if (name.endsWith(".flac")) return "audio/flac";
   return "";
 }
 
@@ -1476,8 +1517,8 @@ function mimeFromUpload(mime, filename) {
   const type = canonicalUploadMime(mime);
   const fromName = mimeFromFilename(filename);
   // Ingest uploads default a missing browser MIME to video/mp4. Trust the filename
-  // when that default would otherwise store a photo as a video.
-  if (fromName && (!type || type === "application/octet-stream" || (type === "video/mp4" && fromName.startsWith("image/")))) {
+  // when that default would otherwise store a photo or audio file as a video.
+  if (fromName && (!type || type === "application/octet-stream" || (type === "video/mp4" && (fromName.startsWith("image/") || fromName.startsWith("audio/"))))) {
     return fromName;
   }
   if (ALLOWED_MIME.has(type)) return type;
@@ -2805,7 +2846,8 @@ async function handleBotClipFile(request, env, clipId) {
   if (!resolvedId) return json({ error: "Clip not found" }, 404);
   const clip = await readClipRow(token, resolvedId);
   if (!clip) return json({ error: "Clip not found" }, 404);
-  const targetPath = clip.render_path || clip.storage_path;
+  const variant = new URL(request.url).searchParams.get("variant");
+  const targetPath = botClipFileTarget(clip, variant);
   if (!targetPath) return json({ error: "File not found" }, 404);
   const signed = await signStorageUrls(token, [targetPath], 900);
   const signedUrl = signed.get(targetPath);
@@ -3250,7 +3292,7 @@ export default {
         const mime = mimeFromUpload(body.mime, body.filename);
         const sizeBytes = Number(body.sizeBytes || 0);
         const folder = String(body.folder || "Shop B-Roll");
-        if (!ALLOWED_MIME.has(mime)) return json({ error: "Use MP4, WebM, MOV, JPEG, PNG, GIF, or WebP" }, 400);
+        if (!ALLOWED_MIME.has(mime)) return json({ error: UPLOAD_MIME_ERROR }, 400);
         if (!Number.isFinite(sizeBytes) || sizeBytes <= 0 || sizeBytes > MAX_UPLOAD_BYTES) {
           return json({ error: "File must be between 1 byte and 50 MB" }, 400);
         }
@@ -3292,7 +3334,7 @@ export default {
         if (!/^[a-zA-Z0-9._-]+$/.test(clipId) || !storagePath.startsWith("raw/")) {
           return json({ error: "Invalid clipId or storagePath" }, 400);
         }
-        if (!ALLOWED_MIME.has(mime)) return json({ error: "Use MP4, WebM, MOV, JPEG, PNG, GIF, or WebP" }, 400);
+        if (!ALLOWED_MIME.has(mime)) return json({ error: UPLOAD_MIME_ERROR }, 400);
         if (!Number.isFinite(sizeBytes) || sizeBytes <= 0 || sizeBytes > MAX_UPLOAD_BYTES) {
           return json({ error: "File must be between 1 byte and 50 MB" }, 400);
         }
@@ -3485,18 +3527,18 @@ export default {
       const clipFileMatch = path.match(/^\/api\/clips\/([a-zA-Z0-9._-]+)\/(file|thumb)$/);
       if (method === "GET" && clipFileMatch) {
         const [, clipId, kind] = clipFileMatch;
-        const rows = await sbRest(token, `/command_clips?id=eq.${encodeURIComponent(clipId)}&select=id,storage_path,thumb_path,render_path&limit=1`);
+        const rows = await sbRest(token, `/command_clips?id=eq.${encodeURIComponent(clipId)}&select=id,mime,storage_path,thumb_path,render_path&limit=1`);
         const clip = rows[0];
         if (!clip) return json({ error: "Clip not found" }, 404);
         const variant = url.searchParams.get("variant");
-        const targetPath = kind === "thumb" ? clip.thumb_path : (variant === "rendered" ? clip.render_path : clip.storage_path);
+        const targetPath = clipFileTarget(clip, kind, variant);
         if (!targetPath) return json({ error: "File not found" }, 404);
         const signed = await signStorageUrls(token, [targetPath], 900);
         const signedUrl = signed.get(targetPath);
         if (!signedUrl) return json({ error: "Could not sign file URL" }, 500);
         const download = url.searchParams.get("download") === "1";
         return Response.redirect(
-          download ? `${signedUrl}&download=${encodeURIComponent(clipId + (variant === "rendered" ? "-edited" : "") + ".mp4")}` : signedUrl,
+          download ? `${signedUrl}&download=${encodeURIComponent(clipDownloadName(clip, targetPath, variant))}` : signedUrl,
           302,
         );
       }
@@ -4099,5 +4141,7 @@ export {
   applyFreshEditPlaybackUrls,
   refreshEditsPlaybackUrls,
   resolvePlaybackUrl,
+  clipFileTarget,
+  botClipFileTarget,
 };
 

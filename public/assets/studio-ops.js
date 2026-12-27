@@ -49,21 +49,29 @@
   const NAV_SOCIALS = "studio-ops-nav-socials";
   const NAV_POST = "studio-ops-nav-post";
   const NAV_CHAT = "studio-ops-nav-chat";
+  const NAV_VAULT = "studio-ops-nav-vault";
   const NAV_WRAP = "studio-ops-nav-wrap";
   const HEADER_POST = "studio-ops-header-post";
   const HEADER_CHAT = "studio-ops-header-chat";
   const HEADER_SOCIALS = "studio-ops-header-socials";
+  const HEADER_VAULT = "studio-ops-header-vault";
   const TEXT_POST_ID = "text-link-post";
   const GENERAL_CLIP_ID = "general-new-video";
   const GENERAL_CLIP_TITLE = "General / New Video";
-  const CHAT_PLACEHOLDER = "Tell the bots what to change, or drop a raw video...";
+  const CHAT_PLACEHOLDER = "Tell the bots what to change, or drop a raw video or audio file...";
   const CHAT_EDIT_PLACEHOLDER = "Tell Command Studio what to change on this video...";
+  const UPLOAD_HINT = "Use MP4, WebM, MOV, M4A, MP3, WAV, AAC, OGG, FLAC, JPEG, PNG, GIF, WebP, or HEIC.";
   const CHAT_CHIPS = ["Make the hook punchier", "Cut the pause at 0:04", "Swap the caption"];
   const CLIP_FOLDERS = ["Founders On-Camera", "Deal Stories", "Shop B-Roll", "Raven Demos"];
   const DEFAULT_UPLOAD_FOLDER = "Founders On-Camera";
   const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
-  const ALLOWED_MIME = new Set(["video/mp4", "video/webm", "video/quicktime", "image/jpeg", "image/png", "image/webp", "image/gif"]);
-  const FILE_ACCEPT = "video/mp4,video/webm,video/quicktime,.mp4,.mov,.webm,.m4v,image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif,.jpg,.jpeg,.png,.webp,.gif,.heic,.heif";
+  const ALLOWED_MIME = new Set([
+    "video/mp4", "video/webm", "video/quicktime",
+    "image/jpeg", "image/png", "image/webp", "image/gif",
+    "audio/mp4", "audio/mpeg", "audio/wav", "audio/aac",
+    "audio/ogg", "audio/webm", "audio/flac",
+  ]);
+  const FILE_ACCEPT = "video/mp4,video/webm,video/quicktime,.mp4,.mov,.webm,.m4v,image/jpeg,image/png,image/webp,image/gif,image/heic,image/heif,.jpg,.jpeg,.png,.webp,.gif,.heic,.heif,audio/mp4,audio/x-m4a,audio/mpeg,audio/wav,audio/x-wav,audio/aac,audio/ogg,audio/webm,audio/flac,.m4a,.mp3,.wav,.aac,.ogg,.flac";
   const LIVE_STEPS = ["Uploading", "Cutting & Captions", "Rendering"];
 
   const state = {
@@ -111,6 +119,10 @@
     uploadStatus: "",
     uploadBusy: false,
     attachError: "",
+    rawVaultFilter: "all",
+    rawVaultQuery: "",
+    rawVaultError: "",
+    rawVaultStatus: "",
   };
 
   function loadJson(key, fallback) {
@@ -348,6 +360,11 @@
         createdAt: extra && extra.createdAt,
         width: extra && extra.width,
         height: extra && extra.height,
+        filename: extra && extra.filename,
+        sample: extra && extra.sample,
+        storagePath: extra && extra.storagePath,
+        sizeBytes: extra && extra.sizeBytes,
+        durationSec: extra && extra.durationSec,
       });
     };
     (state.clips || []).forEach((clip) => remember(clip.title, clip));
@@ -394,6 +411,10 @@
       createdAt: clip.created_at || clip.createdAt || "",
       width: clip.width || null,
       height: clip.height || null,
+      sample: Boolean(clip.sample),
+      storagePath: clip.storage_path || clip.storagePath || "",
+      sizeBytes: clip.size_bytes || clip.sizeBytes || 0,
+      durationSec: clip.duration_sec || clip.durationSec || null,
     };
   }
   function formatBytes(bytes) {
@@ -406,6 +427,11 @@
     const mime = String(type || "").toLowerCase().trim();
     if (mime === "image/jpg" || mime === "image/pjpeg") return "image/jpeg";
     if (mime === "image/heif" || mime === "image/heic-sequence" || mime === "image/heif-sequence") return "image/heic";
+    if (mime === "audio/x-m4a" || mime === "audio/m4a") return "audio/mp4";
+    if (mime === "audio/x-wav" || mime === "audio/wave" || mime === "audio/vnd.wave") return "audio/wav";
+    if (mime === "audio/mp3") return "audio/mpeg";
+    if (mime === "audio/x-aac") return "audio/aac";
+    if (mime === "audio/x-flac") return "audio/flac";
     return mime;
   }
   function mimeFromName(name) {
@@ -418,12 +444,18 @@
     if (value.endsWith(".webp")) return "image/webp";
     if (value.endsWith(".gif")) return "image/gif";
     if (value.endsWith(".heic") || value.endsWith(".heif")) return "image/heic";
+    if (value.endsWith(".m4a")) return "audio/mp4";
+    if (value.endsWith(".mp3")) return "audio/mpeg";
+    if (value.endsWith(".wav")) return "audio/wav";
+    if (value.endsWith(".aac")) return "audio/aac";
+    if (value.endsWith(".ogg") || value.endsWith(".oga")) return "audio/ogg";
+    if (value.endsWith(".flac")) return "audio/flac";
     return "";
   }
   function mimeFromFile(file) {
     const type = canonicalMime(file && file.type);
     const fromName = mimeFromName(file && file.name);
-    if (fromName && (!type || type === "application/octet-stream" || (type === "video/mp4" && fromName.startsWith("image/")))) {
+    if (fromName && (!type || type === "application/octet-stream" || (type === "video/mp4" && (fromName.startsWith("image/") || fromName.startsWith("audio/"))))) {
       return fromName;
     }
     if (ALLOWED_MIME.has(type) || type === "image/heic") return type;
@@ -459,7 +491,7 @@
       }
     }
     if (!ALLOWED_MIME.has(mime)) {
-      throw new Error("Use MP4, WebM, MOV, JPEG, PNG, GIF, WebP, or HEIC.");
+      throw new Error(UPLOAD_HINT);
     }
     return fileWithMime(file, mime);
   }
@@ -476,7 +508,7 @@
     if (dt.files && dt.files.length) return true;
     const types = dragTypes(ev);
     if (types.includes("Files") || types.includes("application/x-moz-file")) return true;
-    if (types.some((type) => /^(image|video)\//.test(type) || type === "public.file-url")) return true;
+    if (types.some((type) => /^(image|video|audio)\//.test(type) || type === "public.file-url")) return true;
     // Safari hides file types until drop, so an empty type list still has to be treated as a file drag.
     return types.length === 0;
   }
@@ -846,8 +878,67 @@
     if (!clip) return "";
     return clip.renderedUrl || clip.rawUrl || clip.url || "";
   }
+  function rawVaultKind(clip) {
+    if (!clip || clip.sample) return "";
+    const mime = String(clip.mime || "").toLowerCase();
+    const filename = String(clip.filename || "").toLowerCase();
+    const storagePath = String(clip.storagePath || "");
+    if (!storagePath.startsWith("raw/")) return "";
+    if (mime.startsWith("image/") || filename.endsWith(".svg") || mime === "image/svg+xml") return "";
+    if (mime.startsWith("audio/") || /\.(m4a|mp3|wav|aac|ogg|oga|flac)$/.test(filename)) return "audio";
+    if (mime.startsWith("video/") || /\.(mp4|m4v|mov|qt|webm)$/.test(filename)) return "footage";
+    return "";
+  }
+  function rawVaultClips() {
+    const query = String(state.rawVaultQuery || "").trim().toLowerCase();
+    const filter = state.rawVaultFilter || "all";
+    return (state.clips || []).filter((clip) => {
+      const kind = rawVaultKind(clip);
+      if (!kind) return false;
+      if (filter === "footage" && kind !== "footage") return false;
+      if (filter === "audio" && kind !== "audio") return false;
+      if (!query) return true;
+      const hay = [clip.title, clip.filename].join(" ").toLowerCase();
+      return hay.includes(query);
+    }).slice().sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+  }
+  function rawClipUrl(clip) {
+    return playableMediaUrl((clip && (clip.rawUrl || "")) || "");
+  }
+  function rawDownloadUrl(clip) {
+    return rawClipUrl(clip);
+  }
+  function formatDuration(seconds) {
+    const value = Number(seconds);
+    if (!Number.isFinite(value) || value <= 0) return "";
+    const whole = Math.round(value);
+    const mins = Math.floor(whole / 60);
+    const secs = String(whole % 60).padStart(2, "0");
+    return mins + ":" + secs;
+  }
+  async function readAudioMeta(file) {
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const audio = document.createElement("audio");
+      audio.preload = "metadata";
+      audio.src = objectUrl;
+      await new Promise((resolve, reject) => {
+        const timer = window.setTimeout(() => reject(new Error("timeout")), 8000);
+        audio.onloadedmetadata = () => { window.clearTimeout(timer); resolve(); };
+        audio.onerror = () => { window.clearTimeout(timer); reject(new Error("audio error")); };
+      });
+      const durationSec = Number.isFinite(audio.duration) ? Math.round(audio.duration * 100) / 100 : null;
+      return { durationSec, width: null, height: null, thumbBase64: null };
+    } catch {
+      return { durationSec: null, width: null, height: null, thumbBase64: null };
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
   async function readVideoMeta(file) {
-    if (!file || !String(file.type || mimeFromFile(file)).startsWith("video/")) {
+    const mime = String((file && file.type) || mimeFromFile(file) || "");
+    if (mime.startsWith("audio/")) return readAudioMeta(file);
+    if (!file || !mime.startsWith("video/")) {
       return { durationSec: null, width: null, height: null, thumbBase64: null };
     }
     const objectUrl = URL.createObjectURL(file);
@@ -1160,9 +1251,10 @@
   function previewFromCard(card) {
     const clipId = (card && card.getAttribute && (card.getAttribute("data-phone-clip") || card.getAttribute("data-clip-id"))) || "";
     const clip = clipByAnyId(clipId) || clipFromStudioCard(card);
-    const live = playableMediaUrl(videoUrlForClip(clip));
+    const wantsRaw = Boolean(card && card.getAttribute && card.getAttribute("data-phone-raw") === "1");
+    const live = wantsRaw ? rawClipUrl(clip) : playableMediaUrl(videoUrlForClip(clip));
     const stored = playableMediaUrl((card && card.getAttribute && card.getAttribute("data-phone-preview")) || "");
-    const url = live || stored;
+    const url = wantsRaw ? (stored || live) : (live || stored);
     const downloadUrl = playableMediaUrl((card && card.getAttribute && card.getAttribute("data-phone-download")) || "")
       || playableMediaUrl(downloadUrlForClip(clip, url))
       || url;
@@ -1173,7 +1265,7 @@
       mime: (card && card.getAttribute && card.getAttribute("data-phone-mime")) || (clip && clip.mime) || "",
       clipId: (clip && (clip.workspaceId || clip.id)) || clipId || "",
       caption: clipCaptionValue(clip),
-      variant: (clip && clip.renderedUrl) ? "rendered" : "raw",
+      variant: wantsRaw ? "raw" : ((clip && clip.renderedUrl) ? "rendered" : "raw"),
     };
   }
   function clipFromStudioCard(card) {
@@ -1188,7 +1280,7 @@
     const modal = document.getElementById("studio-ops-phone-modal");
     if (modal) modal.remove();
     document.body.classList.remove("studio-ops-phone-open");
-    if (wasOpen && (state.view === "chat" || state.view === "post")) renderPanel();
+    if (wasOpen && (state.view === "chat" || state.view === "post" || state.view === "vault")) renderPanel();
   }
   function mountPhonePreview() {
     const existing = document.getElementById("studio-ops-phone-modal");
@@ -1227,6 +1319,7 @@
     } else if (closeBtn && !captionEditorBusy()) closeBtn.focus();
     const media = modal.querySelector("video");
     if (media) {
+      media.muted = false;
       media.addEventListener("fullscreenchange", () => {
         if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
       });
@@ -1477,7 +1570,8 @@
       if (btn.id === NAV_SOCIALS) btn.classList.toggle("active", view === "socials");
       if (btn.id === NAV_POST) btn.classList.toggle("active", view === "post");
       if (btn.id === NAV_CHAT) btn.classList.toggle("active", view === "chat");
-      if (view && btn.id !== NAV_SOCIALS && btn.id !== NAV_POST && btn.id !== NAV_CHAT) btn.classList.remove("active");
+      if (btn.id === NAV_VAULT) btn.classList.toggle("active", view === "vault");
+      if (view && btn.id !== NAV_SOCIALS && btn.id !== NAV_POST && btn.id !== NAV_CHAT && btn.id !== NAV_VAULT) btn.classList.remove("active");
     });
     const headerBtn = document.getElementById(HEADER_POST);
     if (headerBtn) headerBtn.classList.toggle("is-active", view === "post");
@@ -1485,6 +1579,8 @@
     if (headerChat) headerChat.classList.toggle("is-active", view === "chat");
     const headerSocials = document.getElementById(HEADER_SOCIALS);
     if (headerSocials) headerSocials.classList.toggle("is-active", view === "socials");
+    const headerVault = document.getElementById(HEADER_VAULT);
+    if (headerVault) headerVault.classList.toggle("is-active", view === "vault");
     const panel = document.getElementById("studio-ops-panel");
     if (panel) panel.dataset.sig = "";
     const chat = document.getElementById("studio-ops-chat");
@@ -1524,6 +1620,12 @@
       socials.className = "nav-btn studio-ops-nav-socials";
       socials.innerHTML = "Socials &amp; Bots";
       socials.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); setOpsView("socials"); });
+      const vault = document.createElement("button");
+      vault.type = "button";
+      vault.id = NAV_VAULT;
+      vault.className = "nav-btn studio-ops-nav-vault";
+      vault.innerHTML = "Raw Vault";
+      vault.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); setOpsView("vault"); });
       const chat = document.createElement("button");
       chat.type = "button";
       chat.id = NAV_CHAT;
@@ -1531,6 +1633,7 @@
       chat.innerHTML = "Video Edit Chat";
       chat.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); setOpsView("chat"); });
       wrap.appendChild(label);
+      wrap.appendChild(vault);
       wrap.appendChild(chat);
       wrap.appendChild(post);
       wrap.appendChild(socials);
@@ -1547,23 +1650,51 @@
       chat.innerHTML = "Video Edit Chat";
       chat.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); setOpsView("chat"); });
       const post = document.getElementById(NAV_POST);
-      if (post) wrap.insertBefore(chat, post);
+      if (post && post.parentNode === wrap) wrap.insertBefore(chat, post);
       else wrap.appendChild(chat);
+    }
+    if (!document.getElementById(NAV_VAULT)) {
+      const wrap = document.getElementById(NAV_WRAP);
+      const vault = document.createElement("button");
+      vault.type = "button";
+      vault.id = NAV_VAULT;
+      vault.className = "nav-btn studio-ops-nav-vault";
+      vault.innerHTML = "Raw Vault";
+      vault.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); setOpsView("vault"); });
+      const chat = document.getElementById(NAV_CHAT);
+      if (chat && chat.parentNode === wrap) wrap.insertBefore(vault, chat);
+      else wrap.appendChild(vault);
     }
     if (state.view) {
       const socials = document.getElementById(NAV_SOCIALS);
       const post = document.getElementById(NAV_POST);
       const chat = document.getElementById(NAV_CHAT);
+      const vault = document.getElementById(NAV_VAULT);
       if (socials) socials.classList.toggle("active", state.view === "socials");
       if (post) post.classList.toggle("active", state.view === "post");
       if (chat) chat.classList.toggle("active", state.view === "chat");
+      if (vault) vault.classList.toggle("active", state.view === "vault");
     }
   }
 
+  function placeHeaderButton(parent, button, after) {
+    if (!parent || !button) return;
+    if (after && after.parentNode === parent) parent.insertBefore(button, after.nextSibling);
+    else parent.insertBefore(button, parent.firstChild);
+  }
   function injectHeaderPost() {
     const topbar = document.querySelector(".topbar");
     if (!topbar) return;
-    const topRight = topbar.querySelector(".top-right");
+    const topRight = topbar.querySelector(".top-right") || topbar;
+    if (!document.getElementById(HEADER_VAULT)) {
+      const vaultBtn = document.createElement("button");
+      vaultBtn.type = "button";
+      vaultBtn.id = HEADER_VAULT;
+      vaultBtn.className = "amber-btn studio-ops-header-vault";
+      vaultBtn.textContent = "Raw Vault";
+      vaultBtn.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); setOpsView("vault"); });
+      topRight.insertBefore(vaultBtn, topRight.firstChild);
+    }
     if (!document.getElementById(HEADER_CHAT)) {
       const chatBtn = document.createElement("button");
       chatBtn.type = "button";
@@ -1571,8 +1702,7 @@
       chatBtn.className = "amber-btn studio-ops-header-chat";
       chatBtn.textContent = "Video Edit Chat";
       chatBtn.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); setOpsView("chat"); });
-      if (topRight) topRight.insertBefore(chatBtn, topRight.firstChild);
-      else topbar.appendChild(chatBtn);
+      placeHeaderButton(topRight, chatBtn, document.getElementById(HEADER_VAULT));
     }
     if (!document.getElementById(HEADER_POST)) {
       const btn = document.createElement("button");
@@ -1581,10 +1711,7 @@
       btn.className = "amber-btn studio-ops-header-post";
       btn.textContent = "Post & Schedule";
       btn.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); setOpsView("post"); });
-      const chatBtn = document.getElementById(HEADER_CHAT);
-      const postBefore = chatBtn && chatBtn.parentElement === topRight ? chatBtn.nextSibling : (topRight && topRight.firstChild);
-      if (topRight) topRight.insertBefore(btn, postBefore || null);
-      else topbar.appendChild(btn);
+      placeHeaderButton(topRight, btn, document.getElementById(HEADER_CHAT));
     }
     if (!document.getElementById(HEADER_SOCIALS)) {
       const socialsBtn = document.createElement("button");
@@ -1593,10 +1720,7 @@
       socialsBtn.className = "ghost studio-ops-header-socials";
       socialsBtn.textContent = "Socials & Bots";
       socialsBtn.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); setOpsView("socials"); });
-      const postBtn = document.getElementById(HEADER_POST);
-      const socialsBefore = postBtn && postBtn.parentElement === topRight ? postBtn.nextSibling : (topRight && topRight.firstChild);
-      if (topRight) topRight.insertBefore(socialsBtn, socialsBefore || null);
-      else topbar.appendChild(socialsBtn);
+      placeHeaderButton(topRight, socialsBtn, document.getElementById(HEADER_POST));
     }
   }
 
@@ -1732,6 +1856,11 @@
       isAwaitingReply() ? "thinking" : (botWorkingActive() ? "working" : ""),
       String((liveEditJob() && (liveEditJob().id || liveEditJob().status || liveEditJob().status_detail)) || ""),
       String((state.botJobs && state.botJobs[0] && (state.botJobs[0].status || state.botJobs[0].progress)) || ""),
+      state.rawVaultFilter || "",
+      state.rawVaultQuery || "",
+      state.rawVaultError || "",
+      state.rawVaultStatus || "",
+      (state.clips || []).map((clip) => [clip.id, clip.rawUrl, clip.mime, clip.storagePath].join(":")).join(","),
     ].join("|");
     if (host.dataset.view === state.view && host.dataset.sig === signature && host.innerHTML) return;
     const draftEl = host.querySelector("#studio-ops-chat-input");
@@ -1755,7 +1884,9 @@
     if (state.view === "socials") host.innerHTML = socialsHtml();
     if (state.view === "post") host.innerHTML = postHtml();
     if (state.view === "chat") host.innerHTML = chatHtml();
+    if (state.view === "vault") host.innerHTML = rawVaultHtml();
     bindPanel(host);
+    if (state.view === "vault") bindVault(host);
     if (state.view === "chat") {
       bindChat(host);
       paintChatVideos(host);
@@ -1848,7 +1979,7 @@
 
     injectViewHelper(".library-mosaic", "Finished videos. Open one in Video Edit Chat or Post & Schedule.");
     injectViewHelper(".cutting-layout .panel", "Clips being cut. Steer the edit in Video Edit Chat.");
-    injectViewHelper(".ingest-layout .panel", "Drop a raw clip here, or use Video Edit Chat to start the AI edit.");
+    injectViewHelper(".ingest-layout .panel", "Drop a raw video or raw audio file here. Every upload stays in Raw Vault.");
     injectViewHelper(".winners-stage .panel, .winners-layout .panel", "Top clips. Double down on a winner from here.");
   }
 
@@ -2601,24 +2732,153 @@
       <p class="meta studio-ops-upload-status" id="studio-ops-upload-status">${escapeHtml(state.uploadStatus || "")}</p>`;
   }
 
+  function rawVaultCardHtml(clip) {
+    const kind = rawVaultKind(clip);
+    const url = rawClipUrl(clip);
+    const downloadUrl = rawDownloadUrl(clip) || url;
+    const when = formatChatTime(clip.createdAt);
+    const size = formatBytes(clip.sizeBytes);
+    const duration = formatDuration(clip.durationSec);
+    const meta = [when, size, duration].filter(Boolean).join(" · ");
+    const title = clip.title || clip.filename || "Raw upload";
+    if (kind === "audio") {
+      return `<article class="studio-ops-vault-card is-audio" data-vault-kind="audio">
+        <strong>${escapeHtml(title)}</strong>
+        <p class="meta">${escapeHtml(meta)}</p>
+        ${url ? `<audio controls preload="metadata" src="${escapeAttr(url)}"></audio>` : `<p class="studio-ops-empty">Audio file is still signing.</p>`}
+        <div class="studio-ops-vault-actions">
+          <button type="button" class="ghost" data-vault-chat="${escapeAttr(clip.workspaceId || clip.id)}">Open in Edit Chat</button>
+          ${downloadUrl ? `<a class="ghost studio-ops-watch" href="${escapeAttr(downloadUrl)}" download="${escapeAttr(clip.filename || title)}">Download</a>` : ""}
+        </div>
+      </article>`;
+    }
+    return `<article class="studio-ops-vault-card is-footage" data-vault-kind="footage" data-phone-preview="${escapeAttr(url)}" data-phone-download="${escapeAttr(downloadUrl || url)}" data-phone-title="${escapeAttr(title)}" data-phone-mime="${escapeAttr(clip.mime || "video/mp4")}" data-phone-clip="${escapeAttr(clip.workspaceId || clip.id)}" data-phone-raw="1">
+      <div class="studio-ops-vault-thumb" data-phone-open role="button" tabindex="0" aria-label="Watch raw footage">
+        ${url ? `<video src="${escapeAttr(url)}" muted playsinline preload="metadata"></video>` : `<span>Raw footage</span>`}
+      </div>
+      <strong>${escapeHtml(title)}</strong>
+      <p class="meta">${escapeHtml(meta)}</p>
+      <div class="studio-ops-vault-actions">
+        <button type="button" class="amber-btn" data-phone-open>Watch Raw</button>
+        <button type="button" class="ghost" data-vault-chat="${escapeAttr(clip.workspaceId || clip.id)}">Open in Edit Chat</button>
+        ${downloadUrl ? `<a class="ghost studio-ops-watch" href="${escapeAttr(downloadUrl)}" download="${escapeAttr(clip.filename || title)}">Download</a>` : ""}
+      </div>
+    </article>`;
+  }
+  function rawVaultHtml() {
+    const clips = rawVaultClips();
+    const filter = state.rawVaultFilter || "all";
+    const pills = [
+      { id: "all", label: "All" },
+      { id: "footage", label: "Raw Footage" },
+      { id: "audio", label: "Raw Audio" },
+    ].map((pill) => `<button type="button" class="studio-ops-pill${filter === pill.id ? " is-on" : ""}" data-vault-filter="${pill.id}"><strong>${pill.label}</strong></button>`).join("");
+    const cards = clips.map(rawVaultCardHtml).join("") || `<p class="studio-ops-empty">${filter === "audio" ? "No raw audio yet. Drop an M4A, MP3, or WAV file here." : filter === "footage" ? "No raw footage yet. Drop an MP4 or MOV here." : "No raw footage or audio yet. Drop a file here to keep it in Raw Vault."}</p>`;
+    return `<div class="panel studio-ops-vault" id="studio-ops-vault-drop">
+      <div class="studio-ops-vault-head">
+        <div>
+          <strong>Raw Vault</strong>
+          <p class="studio-ops-helper">Every uploaded raw video and raw audio file stays here so you can watch or listen anytime.</p>
+        </div>
+      </div>
+      <div class="studio-ops-vault-toolbar">
+        <div class="studio-ops-pill-row">${pills}</div>
+        <input id="studio-ops-vault-search" type="search" placeholder="Search title or filename" value="${escapeAttr(state.rawVaultQuery || "")}">
+      </div>
+      <label class="studio-ops-vault-dropzone" id="studio-ops-vault-dropzone">
+        <strong>Drop raw footage or raw audio here</strong>
+        <span class="meta">MP4, MOV, WebM, M4A, MP3, WAV, AAC, OGG, FLAC. 50 MB max.</span>
+        <input id="studio-ops-vault-input" type="file" accept="${FILE_ACCEPT}" hidden>
+      </label>
+      <p class="studio-ops-attach-error" id="studio-ops-vault-error"${state.rawVaultError ? "" : " hidden"}>${escapeHtml(state.rawVaultError || "")}</p>
+      <p class="meta studio-ops-upload-status" id="studio-ops-vault-status">${escapeHtml(state.rawVaultStatus || "")}</p>
+      <div class="studio-ops-vault-grid">${cards}</div>
+    </div>`;
+  }
+  function bindVault(host) {
+    host.querySelectorAll("[data-vault-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.rawVaultFilter = btn.getAttribute("data-vault-filter") || "all";
+        host.dataset.sig = "";
+        renderPanel();
+      });
+    });
+    const search = host.querySelector("#studio-ops-vault-search");
+    if (search) {
+      search.addEventListener("input", () => {
+        state.rawVaultQuery = search.value;
+        host.dataset.sig = "";
+        renderPanel();
+        const next = document.querySelector("#studio-ops-vault-search");
+        if (next) {
+          next.focus();
+          const end = next.value.length;
+          next.setSelectionRange(end, end);
+        }
+      });
+    }
+    const input = host.querySelector("#studio-ops-vault-input");
+    const zone = host.querySelector("#studio-ops-vault-dropzone");
+    if (zone && input) {
+      input.addEventListener("change", () => {
+        const file = input.files && input.files[0];
+        if (file) void uploadRawVaultFile(file);
+        input.value = "";
+      });
+      bindDropTarget(zone, (file) => { void uploadRawVaultFile(file); });
+    }
+    host.querySelectorAll("[data-vault-chat]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const clip = clipByAnyId(btn.getAttribute("data-vault-chat") || "");
+        openChatForClip(clip);
+      });
+    });
+  }
+  async function uploadRawVaultFile(file) {
+    if (state.uploadBusy) return;
+    state.rawVaultError = "";
+    state.rawVaultStatus = "Preparing upload…";
+    const panel = document.getElementById("studio-ops-panel");
+    if (panel) panel.dataset.sig = "";
+    renderPanel();
+    try {
+      const saved = await uploadStudioFile(file, DEFAULT_UPLOAD_FOLDER, (status) => {
+        state.rawVaultStatus = status;
+        const statusEl = document.getElementById("studio-ops-vault-status");
+        if (statusEl) statusEl.textContent = status;
+      });
+      state.rawVaultStatus = "Saved " + ((saved && (saved.filename || saved.title)) || file.name) + " to Raw Vault";
+      state.rawVaultError = "";
+      if (rawVaultKind(saved) === "audio") state.rawVaultFilter = "audio";
+      else if (rawVaultKind(saved) === "footage") state.rawVaultFilter = "footage";
+    } catch (err) {
+      state.rawVaultError = (err && err.message) || "Could not upload that file.";
+      state.rawVaultStatus = "";
+    } finally {
+      const host = document.getElementById("studio-ops-panel");
+      if (host) host.dataset.sig = "";
+      renderPanel();
+    }
+  }
+
   function chatHtml() {
     const clips = ensureClip();
     const thread = threadForClipId(state.chatClipId);
     const bubbles = thread.length
       ? thread.map(bubbleHtml).join("")
-      : `<div class="studio-ops-empty studio-ops-chat-empty">Drop a photo or raw MP4/MOV here to start the AI edit, or ask to pull up a finished clip.</div>`;
+      : `<div class="studio-ops-empty studio-ops-chat-empty">Drop a photo, raw video, or raw audio file here to start, or ask to pull up a finished clip.</div>`;
     const chips = thread.length ? "" : `<div class="studio-ops-chat-chips">
         ${CHAT_CHIPS.map((chip) => `<button type="button" class="studio-ops-chip" data-chip="${escapeAttr(chip)}">${escapeHtml(chip)}</button>`).join("")}
       </div>`;
     return `<div class="panel studio-ops-chat studio-ops-chat-view" id="studio-ops-chat-drop">
       <div class="studio-ops-drop-overlay" id="studio-ops-drop-overlay" aria-hidden="true">
-        <strong>Drop a photo or raw video to start AI edit</strong>
+        <strong>Drop a photo, raw video, or raw audio file</strong>
       </div>
       <div class="studio-ops-chat-column">
         <div class="studio-ops-chat-head">
           <div class="studio-ops-chat-heading">
             <strong>Video Edit Chat</strong>
-            <p class="studio-ops-helper">Drop a photo or raw video, or tell the bots what to change.</p>
+            <p class="studio-ops-helper">Drop a photo, raw video, or raw audio file, or tell the bots what to change.</p>
           </div>
           ${liveBotProgressHtml(thread)}
         </div>
@@ -2813,14 +3073,14 @@
     try {
       prepared = await prepareStudioFile(file);
     } catch (err) {
-      state.attachError = (err && err.message) || "Use MP4, WebM, MOV, JPEG, PNG, GIF, WebP, or HEIC.";
+      state.attachError = (err && err.message) || UPLOAD_HINT;
       refreshChatPanel();
       return;
     }
     file = prepared;
     const mime = mimeFromFile(file);
     if (!ALLOWED_MIME.has(mime)) {
-      state.attachError = "Use MP4, WebM, MOV, JPEG, PNG, GIF, WebP, or HEIC.";
+      state.attachError = UPLOAD_HINT;
       refreshChatPanel();
       return;
     }
@@ -2844,7 +3104,7 @@
     state.attachError = "";
     state.uploadStatus = "";
     refreshChatPanel();
-    if (String(mime).startsWith("video/")) void startRawVideoEdit();
+    if (String(mime).startsWith("video/") || String(mime).startsWith("audio/")) void startRawVideoEdit();
   }
 
   async function startRawVideoEdit() {
@@ -2853,45 +3113,44 @@
     await sendEdit(host);
   }
 
-  async function uploadPendingAttach() {
-    const pending = state.pendingAttach;
-    if (!pending || !pending.file) return null;
-    const folder = CLIP_FOLDERS.includes(pending.folder) ? pending.folder : DEFAULT_UPLOAD_FOLDER;
-    const mime = pending.mime || mimeFromFile(pending.file);
-    const title = titleFromFilename(pending.name);
+  async function uploadStudioFile(file, folder, onStatus) {
+    const prepared = await prepareStudioFile(file);
+    const mime = mimeFromFile(prepared);
+    if (!prepared.size) throw new Error("That file is empty.");
+    if (prepared.size > MAX_UPLOAD_BYTES) throw new Error("File must be between 1 byte and 50 MB.");
+    const uploadFolder = CLIP_FOLDERS.includes(folder) ? folder : DEFAULT_UPLOAD_FOLDER;
+    const title = titleFromFilename(prepared.name);
+    const report = (status) => { if (typeof onStatus === "function") onStatus(status); };
     state.uploadBusy = true;
-    state.videoWorkActive = true;
-    state.liveProgressStartedAt = Date.now();
-    setChatUploadUi("Preparing upload…", "");
-    refreshChatPanel();
     try {
-      const meta = await readVideoMeta(pending.file);
+      report("Preparing upload…");
+      const meta = await readVideoMeta(prepared);
       const signed = await api("/api/clips/upload-url", {
         method: "POST",
         body: JSON.stringify({
-          filename: pending.name,
+          filename: prepared.name,
           mime,
-          sizeBytes: pending.file.size,
-          folder,
+          sizeBytes: prepared.size,
+          folder: uploadFolder,
           title,
         }),
       });
       if (!signed.uploadUrl) throw new Error("Could not prepare clip upload.");
-      setChatUploadUi("Uploading 0%…");
-      const uploaded = await putWithProgress(signed.uploadUrl, pending.file, mime, (pct) => {
-        setChatUploadUi("Uploading " + pct + "%…");
+      report("Uploading 0%…");
+      const uploaded = await putWithProgress(signed.uploadUrl, prepared, mime, (pct) => {
+        report("Uploading " + pct + "%…");
       });
       if (!uploaded) throw new Error("Direct upload to storage failed. Please try a file under 50 MB.");
-      setChatUploadUi("Saving clip…");
+      report("Saving clip…");
       const complete = await api("/api/clips/upload-complete", {
         method: "POST",
         body: JSON.stringify({
           clipId: signed.clipId,
           storagePath: signed.storagePath,
-          filename: pending.name,
+          filename: prepared.name,
           mime,
-          sizeBytes: pending.file.size,
-          folder,
+          sizeBytes: prepared.size,
+          folder: uploadFolder,
           title,
           durationSec: meta.durationSec,
           width: meta.width,
@@ -2903,17 +3162,36 @@
         state.clips = complete.clips.filter((clip) => clip && clip.title).map(mapWorkspaceClip);
       }
       const saved = (complete.clips || []).find((clip) => clip.id === complete.uploadedClipId)
-        || { id: complete.uploadedClipId, title, status: "raw", folder, mime, raw_url: "", rendered_url: "" };
+        || { id: complete.uploadedClipId, title, status: "raw", folder: uploadFolder, mime, raw_url: "", rendered_url: "", storage_path: signed.storagePath, filename: prepared.name, size_bytes: prepared.size };
       const mapped = mapWorkspaceClip({
         ...saved,
         title: saved.title || title,
         status: saved.status || "raw",
-        folder: saved.folder || folder,
+        folder: saved.folder || uploadFolder,
         mime: saved.mime || mime,
+        storage_path: saved.storage_path || signed.storagePath,
+        filename: saved.filename || prepared.name,
+        size_bytes: saved.size_bytes || prepared.size,
       });
       if (!state.clips.some((clip) => clip.workspaceId === mapped.workspaceId || clip.id === mapped.id)) {
         state.clips = [mapped, ...(state.clips || [])];
       }
+      return mapped;
+    } finally {
+      state.uploadBusy = false;
+    }
+  }
+
+  async function uploadPendingAttach() {
+    const pending = state.pendingAttach;
+    if (!pending || !pending.file) return null;
+    const folder = CLIP_FOLDERS.includes(pending.folder) ? pending.folder : DEFAULT_UPLOAD_FOLDER;
+    state.videoWorkActive = true;
+    state.liveProgressStartedAt = Date.now();
+    setChatUploadUi("Preparing upload…", "");
+    refreshChatPanel();
+    try {
+      const mapped = await uploadStudioFile(pending.file, folder, (status) => setChatUploadUi(status));
       state.chatClipId = mapped.workspaceId || mapped.id;
       state.chatClipTitle = mapped.title;
       state.pendingAttach = null;
@@ -2921,11 +3199,9 @@
       state.attachError = "";
       return mapped;
     } catch (err) {
-      state.attachError = (err && err.message) || "Could not upload that video.";
+      state.attachError = (err && err.message) || "Could not upload that file.";
       state.uploadStatus = "";
       throw err;
-    } finally {
-      state.uploadBusy = false;
     }
   }
 
@@ -2997,7 +3273,7 @@
       }
     }
     const panel = document.getElementById("studio-ops-panel");
-    if (panel && state.view === "chat" && !state.uploadBusy) {
+    if (panel && (state.view === "chat" || state.view === "vault") && !state.uploadBusy) {
       backgroundRenderPanel();
     }
     if (state.view === "chat") {
@@ -3016,6 +3292,7 @@
     const input = host.querySelector("#studio-ops-chat-input");
     let message = (input && input.value || "").trim();
     const pendingName = state.pendingAttach && state.pendingAttach.name;
+    const pendingMime = (state.pendingAttach && state.pendingAttach.mime) || "";
     if (!message && !pendingName) return;
     if (pendingName) {
       try {
@@ -3024,7 +3301,7 @@
         refreshChatPanel();
         return;
       }
-      if (!message) message = "Uploaded raw video: " + pendingName;
+      if (!message) message = (String(pendingMime).startsWith("audio/") ? "Uploaded raw audio: " : "Uploaded raw video: ") + pendingName;
     }
     const clipId = state.chatClipId || GENERAL_CLIP_ID;
     const clipTitle = state.chatClipTitle || GENERAL_CLIP_TITLE;
@@ -3156,7 +3433,7 @@
   function onDocClick(e) {
     const btn = e.target.closest && e.target.closest(".sidebar .nav-btn, .section-switch button");
     if (!btn) return;
-    if (btn.id === NAV_SOCIALS || btn.id === NAV_POST || btn.id === NAV_CHAT) return;
+    if (btn.id === NAV_SOCIALS || btn.id === NAV_POST || btn.id === NAV_CHAT || btn.id === NAV_VAULT) return;
     if (state.view) setOpsView(null);
   }
 
@@ -3256,7 +3533,7 @@
       const panelFocused = panel && panel.contains(document.activeElement);
       if (state.view) {
         if (!panel || panel.hidden || (panel.dataset.view !== state.view && !panelFocused)) renderPanel();
-        else if (state.view === "chat" && !panelFocused) backgroundRenderPanel();
+        else if ((state.view === "chat" || state.view === "vault") && !panelFocused) backgroundRenderPanel();
         else if (panel.parentElement !== stage) stage.appendChild(panel);
       } else if (panel && !panel.hidden) {
         renderPanel();
