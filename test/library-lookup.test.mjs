@@ -67,7 +67,7 @@ function jsonResponse(data, status = 200) {
   });
 }
 
-function makeHarness(library = LIBRARY) {
+function makeHarness(library = LIBRARY, options = {}) {
   const webhookCalls = [];
   const waitUntilJobs = [];
   const aiCalls = [];
@@ -75,7 +75,7 @@ function makeHarness(library = LIBRARY) {
     socials: { groups: {} },
     posts: [],
     edits: {},
-    visuals: {
+    visuals: options.visuals === undefined ? {
       "clip-joe-talk": {
         description: "Joe Allen IV talking to camera, curly light hair, dark suit.",
         people: ["Joe"],
@@ -91,7 +91,7 @@ function makeHarness(library = LIBRARY) {
         people: ["Casey"],
         taggedAt: "2026-12-25T12:05:00.000Z",
       },
-    },
+    } : options.visuals,
   };
 
   const originalFetch = globalThis.fetch;
@@ -236,6 +236,47 @@ describe("library lookup intent and matching", () => {
     });
     assert.equal(talking?.id, "clip-joe-talk");
   });
+
+  it("does not treat a Casey-titled clip as Joe just because Joe uploaded it", () => {
+    const liveLibrary = [
+      {
+        id: "casey-ai",
+        title: "casey-bci-apartment-highfive-15s-v4",
+        filename: "casey-bci-apartment-highfive-15s-v4.mp4",
+        caption: "Apartment high five",
+        mime: "video/mp4",
+        status: "finished",
+        created_by: "Joe Allen IV",
+        render_path: "renders/casey-ai.mp4",
+      },
+      {
+        id: "img-6145",
+        title: "IMG_6145",
+        filename: "IMG_6145.MOV",
+        caption: "IMG_6145",
+        mime: "video/quicktime",
+        status: "raw",
+        created_by: "Joe Allen IV",
+        storage_path: "raw/img-6145.mov",
+      },
+    ];
+    const match = matchLibraryClip("pull up the clip of me", liveLibrary, {
+      actorName: "Joe Allen IV",
+      actorEmail: "jalleniv15@gmail.com",
+      actor: { displayName: "Joe Allen IV", email: "jalleniv15@gmail.com" },
+    });
+    assert.notEqual(match?.id, "casey-ai");
+    assert.equal(match?.id, "img-6145");
+    const unnamed = matchLibraryClip("pull up the clip of me", [
+      liveLibrary[0],
+      { ...liveLibrary[1], created_by: "Casey Adams" },
+    ], {
+      actorName: "Joe Allen IV",
+      actorEmail: "jalleniv15@gmail.com",
+      actor: { displayName: "Joe Allen IV", email: "jalleniv15@gmail.com" },
+    });
+    assert.equal(unnamed, null);
+  });
 });
 
 describe("writeStudioEdit library pull-up", () => {
@@ -321,6 +362,62 @@ describe("writeStudioEdit library pull-up", () => {
     const { payload } = await postChat(harness, "find Casey's clip");
     assert.equal(payload.reply.videoClipId, "clip-casey");
     assert.match(payload.reply.message, /Casey shop walk|Casey/i);
+  });
+
+  it("does not attach Casey's clip when Joe asks for the clip of me", async () => {
+    harness.restore();
+    harness = makeHarness([
+      {
+        id: "casey-ai",
+        title: "casey-bci-apartment-highfive-15s-v4",
+        filename: "casey-bci-apartment-highfive-15s-v4.mp4",
+        caption: "Apartment high five",
+        folder: "Founders On-Camera",
+        status: "finished",
+        mime: "video/mp4",
+        storage_path: "raw/casey-ai.mp4",
+        render_path: "renders/casey-ai.mp4",
+        created_by: "Joe Allen IV",
+        created_at: "2026-12-28T06:00:00.000Z",
+      },
+      {
+        id: "img-6145",
+        title: "IMG_6145",
+        filename: "IMG_6145.MOV",
+        caption: "IMG_6145",
+        folder: "Founders On-Camera",
+        status: "raw",
+        mime: "video/quicktime",
+        storage_path: "raw/img-6145.mov",
+        created_by: "Joe Allen IV",
+        created_at: "2026-12-27T12:00:00.000Z",
+      },
+    ]);
+    const { payload, latencyMs } = await postChat(harness, "pull up the clip of me");
+    assert.equal(payload.intent, "lookup");
+    assert.notEqual(payload.reply.videoClipId, "casey-ai");
+    assert.equal(payload.reply.videoClipId, "img-6145");
+    assert.doesNotMatch(payload.reply.message, /Close ones:/i);
+    assert.match(payload.reply.message, /IMG_6145/);
+    assert.ok(latencyMs < 2000, `clip-of-me latency ${latencyMs}ms`);
+  });
+
+  it("does not block the chat reply on slow vision tagging", async () => {
+    harness.restore();
+    harness = makeHarness(LIBRARY, { visuals: {} });
+    harness.env.AI.run = async (model, input) => {
+      harness.aiCalls.push({ model, input });
+      if (/llama-3.2-11b-vision/i.test(String(model))) {
+        await new Promise((resolve) => setTimeout(resolve, 5000));
+        return { response: JSON.stringify({ description: "A person on camera.", people: ["person"] }) };
+      }
+      return { response: "I can pull up IMG_2048, Storefront still, or Casey shop walk. Which one do you want?" };
+    };
+    const started = Date.now();
+    const { payload } = await postChat(harness, "pull up the clip of me");
+    const latencyMs = Date.now() - started;
+    assert.ok(latencyMs < 2000, `vision must not block chat, latency ${latencyMs}ms`);
+    assert.doesNotMatch(payload.reply.message, /Close ones:/i);
   });
 });
 
