@@ -58,10 +58,10 @@
   const TEXT_POST_ID = "text-link-post";
   const GENERAL_CLIP_ID = "general-new-video";
   const GENERAL_CLIP_TITLE = "General / New Video";
-  const CHAT_PLACEHOLDER = "Tell the bots what to change, or drop a raw video or audio file...";
-  const CHAT_EDIT_PLACEHOLDER = "Tell Command Studio what to change on this video...";
+  const CHAT_PLACEHOLDER = "Text Command Studio...";
+  const CHAT_EDIT_PLACEHOLDER = "Text a tweak for this clip...";
   const UPLOAD_HINT = "Use MP4, WebM, MOV, M4A, MP3, WAV, AAC, OGG, FLAC, JPEG, PNG, GIF, WebP, or HEIC.";
-  const CHAT_CHIPS = ["Make the hook punchier", "Cut the pause at 0:04", "Swap the caption"];
+  const CHAT_CHIPS = ["Make the hook punchier", "Cut the pause at 0:04", "Give me a caption idea"];
   const CLIP_FOLDERS = ["Founders On-Camera", "Deal Stories", "Shop B-Roll", "Raven Demos"];
   const DEFAULT_UPLOAD_FOLDER = "Founders On-Camera";
   const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
@@ -123,6 +123,7 @@
     rawVaultQuery: "",
     rawVaultError: "",
     rawVaultStatus: "",
+    sendingChat: false,
   };
 
   function loadJson(key, fallback) {
@@ -684,14 +685,54 @@
   function isFailedJobStatus(status) {
     return ["failed", "error", "dispatch_failed"].includes(String(status || "").toLowerCase());
   }
+  function isMetadataTweakPrompt(message) {
+    const text = String(message || "");
+    if (/\b(burn[- ]?in|subtitles?|re-?caption|on[- ]screen captions?)\b/i.test(text)) return false;
+    if (/\b((?:caption|hook|title) ideas?|brainstorm)\b/i.test(text)) return false;
+    return /\b(?:change|set|update|rewrite|make)\s+(?:the\s+)?(?:caption|title|notes?)\s+(?:to|as)\b/i.test(text)
+      || /\bcaption\s*(?:to|:)\s+\S/i.test(text)
+      || /\brename\b.+\b(?:to|as)\b/i.test(text);
+  }
   function isVideoWorkPrompt(message) {
     const text = String(message || "");
     if (/^uploaded raw video:/i.test(text.trim())) return true;
+    if (isMetadataTweakPrompt(text)) return false;
+    if (/\b((?:caption|hook|title) ideas?|brainstorm)\b/i.test(text)) return false;
     if (/\b(pull up|show me|show|find|open|play|bring up|look up|where(?:'s| is)|load|get me)\b/i.test(text)
       && !/\b(edit|re-?edit|cut|trim|crop|render|generate|make (?:a |the )?video|new video)\b/i.test(text)) {
       return false;
     }
-    return /\b(edit|re-?edit|cut|trim|crop|re-?cut|render|re-?render|generate|make (?:me )?(?:a |the |another )?video|new video|recut|ffmpeg|b-?roll|zoom(?: in)?|punchier|tighter|pacing|burn[- ]?in|subtitles?|re-?caption|swap (?:the )?caption|change (?:the )?(?:caption|hook|pacing|zooms?)|make the hook|cut the pause|upload(?:ed)? raw)\b/i.test(text);
+    return /\b(edit|re-?edit|cut|trim|crop|re-?cut|render|re-?render|generate|make (?:me )?(?:a |the |another )?video|new video|recut|ffmpeg|b-?roll|zoom(?: in)?|punchier|tighter|pacing|burn[- ]?in|subtitles?|re-?caption|make the hook|cut the pause|upload(?:ed)? raw|make (?:that|it|this) shorter|shorten (?:that|it|this)|boost (?:the )?audio|louder|stitch|dropbox|cut (?:the |that )?stumble)\b/i.test(text);
+  }
+  function sameChatTurn(a, b) {
+    if (!a || !b) return false;
+    if (a.id && b.id && a.id === b.id) return true;
+    if (String(a.role || "") !== String(b.role || "")) return false;
+    if (String(a.message || "") !== String(b.message || "")) return false;
+    if (a.pending || b.pending) return true;
+    const at = Date.parse(a.createdAt || "") || 0;
+    const bt = Date.parse(b.createdAt || "") || 0;
+    if (at && bt && Math.abs(at - bt) > 20000) return false;
+    return true;
+  }
+  function mergeChatThread(local, remote) {
+    const next = Array.isArray(remote) ? remote.slice() : [];
+    (Array.isArray(local) ? local : []).forEach((msg) => {
+      if (!msg) return;
+      if (next.some((item) => sameChatTurn(item, msg))) return;
+      if (msg.pending || String(msg.id || "").indexOf("local-") === 0) next.push(msg);
+    });
+    return next.sort((a, b) => (Date.parse((a && a.createdAt) || "") || 0) - (Date.parse((b && b.createdAt) || "") || 0));
+  }
+  function mergeChatEdits(localEdits, remoteEdits) {
+    const remote = remoteEdits && typeof remoteEdits === "object" ? remoteEdits : {};
+    const local = localEdits && typeof localEdits === "object" ? localEdits : {};
+    const out = {};
+    Object.keys(remote).forEach((key) => { out[key] = Array.isArray(remote[key]) ? remote[key].slice() : []; });
+    Object.keys(local).forEach((key) => {
+      out[key] = mergeChatThread(local[key], out[key]);
+    });
+    return out;
   }
   function isAwaitingReply() {
     return Boolean(state.awaitingReplyAt) && (Date.now() - state.awaitingReplyAt) < 120000;
@@ -1514,7 +1555,7 @@
       const data = await api("/api/studio/state");
       if (data.socials && !socialsEditorBusy()) { state.socials = normalizeSocials(data.socials); saveJson(LS_SOCIALS, state.socials); }
       if (Array.isArray(data.posts)) { state.posts = data.posts; saveJson(LS_POSTS, state.posts); }
-      if (data.edits) { state.edits = data.edits; saveJson(LS_EDITS, state.edits); }
+      if (data.edits) { state.edits = mergeChatEdits(state.edits, data.edits); saveJson(LS_EDITS, state.edits); }
       if (Array.isArray(data.bots) && data.bots.length) state.bots = filterMarketingBotNames(data.bots);
       if (data.botBridge) state.botBridge = data.botBridge;
       if (Array.isArray(data.jobs)) state.botJobs = data.jobs;
@@ -1548,7 +1589,7 @@
     } catch { /* clip list can still come from the page */ }
     try {
       const edits = await api("/api/studio/edits");
-      if (edits.edits) { state.edits = edits.edits; saveJson(LS_EDITS, state.edits); }
+      if (edits.edits) { state.edits = mergeChatEdits(state.edits, edits.edits); saveJson(LS_EDITS, state.edits); }
     } catch { /* shared history stays on the last local copy */ }
   }
 
@@ -2866,7 +2907,7 @@
     const thread = threadForClipId(state.chatClipId);
     const bubbles = thread.length
       ? thread.map(bubbleHtml).join("")
-      : `<div class="studio-ops-empty studio-ops-chat-empty">Drop a photo, raw video, or raw audio file here to start, or ask to pull up a finished clip.</div>`;
+      : `<div class="studio-ops-empty studio-ops-chat-empty">Text me a question, a caption tweak, or drop a raw video or audio file. I'll answer here.</div>`;
     const chips = thread.length ? "" : `<div class="studio-ops-chat-chips">
         ${CHAT_CHIPS.map((chip) => `<button type="button" class="studio-ops-chip" data-chip="${escapeAttr(chip)}">${escapeHtml(chip)}</button>`).join("")}
       </div>`;
@@ -2878,7 +2919,7 @@
         <div class="studio-ops-chat-head">
           <div class="studio-ops-chat-heading">
             <strong>Video Edit Chat</strong>
-            <p class="studio-ops-helper">Drop a photo, raw video, or raw audio file, or tell the bots what to change.</p>
+            <p class="studio-ops-helper">Text Command Studio like a teammate. Follow-ups, caption tweaks, and raw video or audio edits all land here.</p>
           </div>
           ${liveBotProgressHtml(thread)}
         </div>
@@ -2908,7 +2949,8 @@
     const who = role === "founder" ? (msg.founder || founderName()) : (msg.senderName || msg.assignedBot || "Command Studio");
     const when = formatChatTime(msg.createdAt);
     const video = messageVideo(msg);
-    return `<div class="studio-ops-bubble ${role}">${escapeHtml(msg.message || "")}${video ? videoCardHtml(video) : ""}<span class="meta">${escapeHtml(who)}${when ? " · " + escapeHtml(when) : ""}</span></div>`;
+    const pending = msg && msg.pending ? " is-pending" : "";
+    return `<div class="studio-ops-bubble ${role}${pending}">${escapeHtml(msg.message || "")}${video ? videoCardHtml(video) : ""}<span class="meta">${escapeHtml(who)}${when ? " · " + escapeHtml(when) : ""}</span></div>`;
   }
 
   function paintChatVideos(host) {
@@ -3239,7 +3281,7 @@
     try {
       const studio = await api("/api/studio/state");
       if (studio.edits) {
-        state.edits = studio.edits;
+        state.edits = mergeChatEdits(state.edits, studio.edits);
         saveJson(LS_EDITS, state.edits);
       }
       if (Array.isArray(studio.jobs)) state.botJobs = studio.jobs;
@@ -3257,7 +3299,7 @@
     try {
       const data = await api("/api/studio/edits");
       if (data.edits) {
-        state.edits = data.edits;
+        state.edits = mergeChatEdits(state.edits, data.edits);
         saveJson(LS_EDITS, state.edits);
       }
     } catch { /* keep the local shared copy */ }
@@ -3288,16 +3330,18 @@
   }
 
   async function sendEdit(host) {
-    if (state.uploadBusy) return;
+    if (state.uploadBusy || state.sendingChat) return;
     const input = host.querySelector("#studio-ops-chat-input");
     let message = (input && input.value || "").trim();
     const pendingName = state.pendingAttach && state.pendingAttach.name;
     const pendingMime = (state.pendingAttach && state.pendingAttach.mime) || "";
     if (!message && !pendingName) return;
+    state.sendingChat = true;
     if (pendingName) {
       try {
         await uploadPendingAttach();
       } catch {
+        state.sendingChat = false;
         refreshChatPanel();
         return;
       }
@@ -3309,6 +3353,8 @@
     const attachedClip = selectedChatClip();
     const attachedUrl = videoUrlForClip(attachedClip);
     thread.push({
+      id: "local-" + Date.now(),
+      pending: true,
       role: "founder",
       founder: founderName(),
       message,
@@ -3354,13 +3400,21 @@
         state.edits[clipId] = data.thread;
         saveJson(LS_EDITS, state.edits);
       } else if (data.edits) {
-        state.edits = data.edits;
+        state.edits = mergeChatEdits(state.edits, data.edits);
         saveJson(LS_EDITS, state.edits);
       } else if (data.reply) {
-        const next = (state.edits[clipId] || thread).slice();
+        const next = (state.edits[clipId] || thread).filter((msg) => !(msg && msg.pending)).slice();
         next.push(data.reply);
         state.edits[clipId] = next;
         saveJson(LS_EDITS, state.edits);
+      }
+      if (data.tweakApplied) {
+        try {
+          const workspace = await api("/api/workspace");
+          if (Array.isArray(workspace.clips)) {
+            state.clips = workspace.clips.filter((clip) => clip && clip.title).map(mapWorkspaceClip);
+          }
+        } catch { /* keep the last clip copy */ }
       }
       const latest = state.edits[clipId] || [];
       if (data.reply || threadHasBotReplySince(latest, state.awaitingReplyAt || Date.now())) {
@@ -3388,6 +3442,7 @@
     }
     const hostEl = document.getElementById("studio-ops-panel");
     if (hostEl) hostEl.dataset.sig = "";
+    state.sendingChat = false;
     state.refocusChat = true;
     renderPanel();
   }

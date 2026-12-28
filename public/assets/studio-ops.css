@@ -145,6 +145,7 @@ body.studio-ops-phone-open{overflow:hidden}
 .studio-ops-thread{display:flex;flex-direction:column;gap:10px;overflow:auto;overflow-x:hidden;max-height:none;min-height:0;flex:1;padding:12px 4px 16px;margin:0;scroll-behavior:auto;overflow-anchor:none}
 .studio-ops-bubble{max-width:78%;padding:10px 13px;border-radius:18px;font-size:14px;line-height:1.45;overflow-wrap:anywhere;word-break:break-word}
 .studio-ops-bubble.founder{align-self:flex-end;background:linear-gradient(180deg,#ffd27a,#e39a22);color:#2a1604;border-bottom-right-radius:6px}
+.studio-ops-bubble.founder.is-pending{opacity:.82}
 .studio-ops-bubble.bot{align-self:flex-start;background:#06242ed6;border:1px solid rgba(94,234,212,.22);color:var(--text);border-bottom-left-radius:6px}
 .studio-ops-bubble .meta{display:block;margin-top:5px;font-size:10px;opacity:.7}
 .studio-ops-typing,.studio-ops-working{display:inline-flex;flex-wrap:wrap;align-items:center;gap:8px;color:var(--muted);max-width:min(360px,88%)}
@@ -163,7 +164,7 @@ body.studio-ops-phone-open{overflow:hidden}
 .studio-ops-chip{border:1px solid rgba(255,255,255,.12);background:transparent;color:var(--muted);border-radius:999px;padding:4px 8px;font-size:11px}
 .studio-ops-chip:hover{border-color:rgba(94,234,212,.35);color:#fff}
 .studio-ops-composer{display:grid;grid-template-columns:minmax(0,1fr) auto auto auto;gap:6px;align-items:end;padding:8px;border:1px solid rgba(94,234,212,.22);border-radius:22px;background:#041c24d9}
-.studio-ops-composer textarea{min-height:44px;max-height:140px;resize:none;border:0;background:transparent;padding:10px 8px;color:var(--text);outline:none}
+.studio-ops-composer textarea{min-height:44px;max-height:140px;resize:none;border:0;background:transparent;padding:10px 8px;color:var(--text);outline:none;font:inherit;line-height:1.4}
 .studio-ops-composer .ghost,.studio-ops-attach-btn,#studio-ops-mic{color:var(--text);background:transparent;border:1px solid rgba(255,255,255,.16);border-radius:999px;padding:8px 10px}
 .studio-ops-composer .amber-btn{border:0;border-radius:999px;padding:8px 14px;background:linear-gradient(180deg,#ffd27a,#e39a22);color:#2a1604;font-weight:700}
 .studio-ops-composer .ghost.is-listening{border-color:var(--cyan);color:var(--cyan)}
