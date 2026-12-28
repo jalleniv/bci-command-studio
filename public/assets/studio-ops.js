@@ -57,6 +57,7 @@
   const GENERAL_CLIP_ID = "general-new-video";
   const GENERAL_CLIP_TITLE = "General / New Video";
   const CHAT_PLACEHOLDER = "Tell the bots what to change, or drop a raw video...";
+  const CHAT_EDIT_PLACEHOLDER = "Tell Command Studio what to change on this video...";
   const CHAT_CHIPS = ["Make the hook punchier", "Cut the pause at 0:04", "Swap the caption"];
   const CLIP_FOLDERS = ["Founders On-Camera", "Deal Stories", "Shop B-Roll", "Raven Demos"];
   const DEFAULT_UPLOAD_FOLDER = "Founders On-Camera";
@@ -98,6 +99,9 @@
     stickChatBottom: false,
     chatDraft: "",
     clips: [],
+    clipCaptionDrafts: {},
+    clipCaptionDirty: {},
+    clipCaptionNote: "",
     notice: "",
     postWarning: "",
     testResults: {},
@@ -270,6 +274,17 @@
     if (state.view !== "socials") return false;
     const panel = document.getElementById("studio-ops-panel");
     const active = document.activeElement;
+    return Boolean(panel && active && panel.contains(active) && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName));
+  }
+  function captionEditorBusy() {
+    const active = document.activeElement;
+    if (!active || !active.closest) return false;
+    return Boolean(active.closest("#studio-ops-caption, #studio-ops-phone-caption, .studio-ops-card-caption, .studio-ops-phone-caption"));
+  }
+  function panelEditorBusy() {
+    const panel = document.getElementById("studio-ops-panel");
+    const active = document.activeElement;
+    if (captionEditorBusy()) return true;
     return Boolean(panel && active && panel.contains(active) && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName));
   }
   async function api(path, opts) {
@@ -533,9 +548,112 @@
     return postClips().find((clip) => clip.id === state.postClipId) || { id: state.postClipId, title: state.postClipTitle };
   }
   function ensurePostCaption() {
-    if (state.postCaptionEdited && state.postCaption) return state.postCaption;
+    if (state.postCaptionEdited) return state.postCaption;
     state.postCaption = autoCaptionForClip(currentPostClip());
     return state.postCaption;
+  }
+  function clipRecordId(clip) {
+    return String((clip && (clip.workspaceId || clip.id)) || "").trim();
+  }
+  function clipCaptionValue(clip) {
+    const id = clipRecordId(clip);
+    if (id && Object.prototype.hasOwnProperty.call(state.clipCaptionDrafts, id)) return state.clipCaptionDrafts[id];
+    const stored = sanitizeStudioCaption(clip && clip.caption);
+    if (stored) return stored;
+    return autoCaptionForClip(clip);
+  }
+  function rememberClipCaption(clipId, value, dirty) {
+    const id = String(clipId || "").trim();
+    if (!id) return;
+    state.clipCaptionDrafts[id] = String(value || "");
+    if (dirty) state.clipCaptionDirty[id] = true;
+  }
+  function applyClipCaptionLocal(clipId, caption) {
+    const id = String(clipId || "").trim();
+    (state.clips || []).forEach((clip) => {
+      if (clip && (clip.id === id || clip.workspaceId === id)) clip.caption = caption;
+    });
+    if (state.postClipId === id || clipRecordId(currentPostClip()) === id) {
+      state.postCaption = caption;
+      state.postCaptionEdited = true;
+    }
+    if (state.phonePreview && (state.phonePreview.clipId === id)) state.phonePreview.caption = caption;
+  }
+  async function saveClipCaption(clipId, rawCaption) {
+    const matched = clipByAnyId(clipId);
+    const id = clipRecordId(matched) || String(clipId || "").trim();
+    const caption = sanitizeStudioCaption(rawCaption);
+    if (!id) throw new Error("Pick a video before saving the caption.");
+    rememberClipCaption(id, caption, true);
+    const data = await api("/api/clips", {
+      method: "POST",
+      body: JSON.stringify({ action: "caption", id, caption }),
+    });
+    if (Array.isArray(data.clips)) {
+      state.clips = data.clips.filter((clip) => clip && clip.title).map(mapWorkspaceClip);
+    }
+    applyClipCaptionLocal(id, caption);
+    delete state.clipCaptionDirty[id];
+    state.clipCaptionDrafts[id] = caption;
+    state.clipCaptionNote = "Caption saved.";
+    return caption;
+  }
+  function captionEditorHtml(clip, opts) {
+    const id = clipRecordId(clip);
+    if (!id || id === GENERAL_CLIP_ID || id === TEXT_POST_ID) return "";
+    const fieldId = (opts && opts.fieldId) || ("studio-ops-clip-caption-" + id);
+    const note = (opts && opts.note) || "";
+    return `<div class="studio-ops-card-caption" data-caption-clip="${escapeAttr(id)}">
+      <label class="meta">Caption / Description
+        <textarea id="${escapeAttr(fieldId)}" data-caption-input="${escapeAttr(id)}" rows="3">${escapeHtml(clipCaptionValue(clip))}</textarea>
+      </label>
+      <div class="studio-ops-caption-actions">
+        <button type="button" class="amber-btn studio-ops-caption-save" data-caption-save="${escapeAttr(id)}">Save</button>
+        ${note ? `<span class="meta studio-ops-caption-note">${escapeHtml(note)}</span>` : ""}
+      </div>
+    </div>`;
+  }
+  function bindCaptionEditor(root) {
+    if (!root) return;
+    root.querySelectorAll("[data-caption-input]").forEach((input) => {
+      if (input.dataset.captionBound === "1") return;
+      input.dataset.captionBound = "1";
+      input.addEventListener("click", (e) => { e.stopPropagation(); });
+      input.addEventListener("pointerdown", (e) => { e.stopPropagation(); });
+      input.addEventListener("input", () => {
+        rememberClipCaption(input.getAttribute("data-caption-input"), input.value, true);
+        if (state.postClipId && (state.postClipId === input.getAttribute("data-caption-input") || clipRecordId(currentPostClip()) === input.getAttribute("data-caption-input"))) {
+          state.postCaption = input.value;
+          state.postCaptionEdited = true;
+        }
+      });
+    });
+    root.querySelectorAll("[data-caption-save]").forEach((btn) => {
+      if (btn.dataset.captionBound === "1") return;
+      btn.dataset.captionBound = "1";
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const id = btn.getAttribute("data-caption-save") || "";
+        const input = root.querySelector(`[data-caption-input="${CSS.escape(id)}"]`) || document.querySelector(`[data-caption-input="${CSS.escape(id)}"]`);
+        const value = input ? input.value : (state.clipCaptionDrafts[id] || "");
+        btn.disabled = true;
+        void saveClipCaption(id, value).then(() => {
+          const note = (btn.parentElement && btn.parentElement.querySelector(".studio-ops-caption-note")) || null;
+          if (note) note.textContent = "Caption saved.";
+          else if (btn.parentElement) {
+            const span = document.createElement("span");
+            span.className = "meta studio-ops-caption-note";
+            span.textContent = "Caption saved.";
+            btn.parentElement.appendChild(span);
+          }
+        }).catch((err) => {
+          state.clipCaptionNote = (err && err.message) || "Could not save caption.";
+          const note = (btn.parentElement && btn.parentElement.querySelector(".studio-ops-caption-note")) || null;
+          if (note) note.textContent = state.clipCaptionNote;
+        }).finally(() => { btn.disabled = false; });
+      });
+    });
   }
   function jobStatusValue(job) {
     return String((job && (job.status || job.statusDetail || job.status_detail)) || "").toLowerCase();
@@ -948,12 +1066,28 @@
     const download = preview.url
       ? `<a class="ghost studio-ops-watch" href="${escapeAttr(preview.downloadUrl || preview.url)}" download="${escapeAttr((preview.title || "video") + ".mp4")}">Download MP4</a>`
       : "";
+    const clip = clipByAnyId(preview.clipId || "") || { id: preview.clipId, title: preview.title, caption: preview.caption };
+    const captionEditor = preview.clipId
+      ? `<div class="studio-ops-phone-caption studio-ops-card-caption" data-caption-clip="${escapeAttr(preview.clipId)}">
+          <label class="meta">Caption / Description
+            <textarea id="studio-ops-phone-caption" data-caption-input="${escapeAttr(preview.clipId)}" rows="3">${escapeHtml(clipCaptionValue(clip))}</textarea>
+          </label>
+          <div class="studio-ops-caption-actions">
+            <button type="button" class="amber-btn studio-ops-caption-save" data-caption-save="${escapeAttr(preview.clipId)}">Save</button>
+            <span class="meta studio-ops-caption-note">${escapeHtml(state.clipCaptionNote || "")}</span>
+          </div>
+        </div>`
+      : "";
+    const editBtn = preview.clipId
+      ? `<button type="button" class="amber-btn studio-ops-edit-video" data-edit-video="${escapeAttr(preview.clipId)}">Edit Video</button>`
+      : "";
     return `<div class="studio-ops-phone-modal" id="studio-ops-phone-modal" role="dialog" aria-modal="true" aria-label="Phone preview">
       <div class="studio-ops-phone-backdrop" data-phone-close></div>
       <div class="studio-ops-phone-dialog">
         <button type="button" class="studio-ops-phone-close" data-phone-close aria-label="Close phone preview">×</button>
         <div class="studio-ops-phone-frame">${media}</div>
-        <div class="studio-ops-phone-actions">${download}</div>
+        ${captionEditor}
+        <div class="studio-ops-phone-actions">${editBtn}${download}</div>
       </div>
     </div>`;
   }
@@ -972,6 +1106,7 @@
       title: (card && card.getAttribute && card.getAttribute("data-phone-title")) || (clip && clip.title) || "Video",
       mime: (card && card.getAttribute && card.getAttribute("data-phone-mime")) || (clip && clip.mime) || "",
       clipId: (clip && (clip.workspaceId || clip.id)) || clipId || "",
+      caption: clipCaptionValue(clip),
       variant: (clip && clip.renderedUrl) ? "rendered" : "raw",
     };
   }
@@ -991,6 +1126,11 @@
   }
   function mountPhonePreview() {
     const existing = document.getElementById("studio-ops-phone-modal");
+    const existingCaption = existing && existing.querySelector("#studio-ops-phone-caption");
+    if (existingCaption) {
+      rememberClipCaption(existingCaption.getAttribute("data-caption-input"), existingCaption.value, document.activeElement === existingCaption || state.clipCaptionDirty[existingCaption.getAttribute("data-caption-input")]);
+      state.phoneCaptionFocus = document.activeElement === existingCaption;
+    }
     if (existing) existing.remove();
     if (!state.phonePreview) return;
     document.body.insertAdjacentHTML("beforeend", phonePreviewHtml());
@@ -1000,8 +1140,25 @@
     modal.querySelectorAll("[data-phone-close]").forEach((el) => el.addEventListener("click", closePhonePreview));
     const retry = modal.querySelector("[data-phone-retry]");
     if (retry) retry.addEventListener("click", () => { void loadPhonePreviewMedia(state.phonePreview && state.phonePreview.source); });
+    bindCaptionEditor(modal);
+    modal.querySelectorAll("[data-edit-video]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const clip = clipByAnyId(btn.getAttribute("data-edit-video") || "") || {
+          id: btn.getAttribute("data-edit-video") || "",
+          title: (state.phonePreview && state.phonePreview.title) || "",
+        };
+        closePhonePreview();
+        openChatForClip(clip);
+      });
+    });
+    const captionField = modal.querySelector("#studio-ops-phone-caption");
     const closeBtn = modal.querySelector(".studio-ops-phone-close");
-    if (closeBtn) closeBtn.focus();
+    if (captionField && state.phoneCaptionFocus) {
+      captionField.focus();
+      state.phoneCaptionFocus = false;
+    } else if (closeBtn && !captionEditorBusy()) closeBtn.focus();
     const media = modal.querySelector("video");
     if (media) {
       media.addEventListener("fullscreenchange", () => {
@@ -1117,7 +1274,7 @@
   }
   function studioWatchCardFromEvent(e) {
     if (!e.target || !e.target.closest) return null;
-    if (e.target.closest(".studio-ops-chat-this, .studio-ops-post-this, .studio-ops-watch-this, a, select, input, textarea, label")) return null;
+    if (e.target.closest(".studio-ops-chat-this, .studio-ops-post-this, .studio-ops-watch-this, .studio-ops-edit-video, .studio-ops-card-caption, .studio-ops-caption-save, a, select, input, textarea, label, button")) return null;
     return e.target.closest(".library-mosaic .library-card, .library-grid .library-card, .ingest-layout .clip-row, .ingest-layout .mini-card, .cutting-layout .cut-card, .cutting-layout .clip-slot, .desk-preview");
   }
   function bindStudioWatchClicks() {
@@ -1138,6 +1295,7 @@
         mime: (clip && clip.mime) || "",
         clipId: (clip && (clip.workspaceId || clip.id)) || "",
         variant: clip && clip.renderedUrl ? "rendered" : "raw",
+        caption: clipCaptionValue(clip),
       });
     }, true);
   }
@@ -1158,6 +1316,7 @@
           mime: (clip && clip.mime) || "",
           clipId: (clip && (clip.workspaceId || clip.id)) || "",
           variant: clip && clip.renderedUrl ? "rendered" : "raw",
+          caption: clipCaptionValue(clip),
         });
       }));
     });
@@ -1176,9 +1335,36 @@
           mime: (selected && selected.mime) || "",
           clipId: (selected && (selected.workspaceId || selected.id)) || "",
           variant: selected && selected.renderedUrl ? "rendered" : "raw",
+          caption: clipCaptionValue(selected),
         });
       }));
     }
+  }
+
+  function injectClipCaptionEditors() {
+    if (captionEditorBusy()) return;
+    const cards = document.querySelectorAll(".library-mosaic .library-card, .library-grid .library-card, .ingest-layout .clip-row, .cutting-layout .cut-card");
+    cards.forEach((card) => {
+      if (card.hidden || card.style.visibility === "hidden" || card.style.display === "none") return;
+      const clip = clipFromStudioCard(card);
+      if (!clip || !clipRecordId(clip)) return;
+      let box = card.querySelector(":scope > .studio-ops-card-caption");
+      const id = clipRecordId(clip);
+      if (!box) {
+        card.insertAdjacentHTML("beforeend", captionEditorHtml(clip));
+        box = card.querySelector(":scope > .studio-ops-card-caption");
+      } else {
+        box.setAttribute("data-caption-clip", id);
+        const input = box.querySelector("[data-caption-input]");
+        const save = box.querySelector("[data-caption-save]");
+        if (input) {
+          input.setAttribute("data-caption-input", id);
+          if (document.activeElement !== input && !state.clipCaptionDirty[id]) input.value = clipCaptionValue(clip);
+        }
+        if (save) save.setAttribute("data-caption-save", id);
+      }
+      bindCaptionEditor(card);
+    });
   }
 
   async function hydrate() {
@@ -1210,7 +1396,14 @@
       if (Array.isArray(workspace.clips)) {
         state.clips = workspace.clips
           .filter((clip) => clip && clip.title)
-          .map(mapWorkspaceClip);
+          .map(mapWorkspaceClip)
+          .map((clip) => {
+            const id = clipRecordId(clip);
+            if (id && state.clipCaptionDirty[id] && Object.prototype.hasOwnProperty.call(state.clipCaptionDrafts, id)) {
+              return { ...clip, caption: state.clipCaptionDrafts[id] };
+            }
+            return clip;
+          });
       }
     } catch { /* clip list can still come from the page */ }
     try {
@@ -1376,6 +1569,8 @@
 
   function openChatForClip(clip) {
     const chosen = clip || { id: GENERAL_CLIP_ID, title: GENERAL_CLIP_TITLE };
+    state.refocusChat = true;
+    state.chatEditPlaceholder = Boolean(chosen && chosen.id && chosen.id !== GENERAL_CLIP_ID);
     setOpsView("chat", chosen);
   }
 
@@ -1408,7 +1603,7 @@
     cards.forEach((card) => {
       if (card.style.visibility === "hidden") return;
       if (!card.querySelector(".studio-ops-chat-this-card")) {
-        card.appendChild(makeCardAction("studio-ops-chat-this studio-ops-chat-this-card", "Edit in Chat", (e) => {
+        card.appendChild(makeCardAction("studio-ops-chat-this studio-ops-chat-this-card studio-ops-edit-video", "Edit Video", (e) => {
           e.preventDefault();
           e.stopPropagation();
           openChatForClip(selectedClipFromCard(card));
@@ -1491,6 +1686,14 @@
     const draftEl = host.querySelector("#studio-ops-chat-input");
     if (draftEl) state.chatDraft = draftEl.value;
     const chatInputFocused = Boolean(draftEl && document.activeElement === draftEl);
+    const captionEl = host.querySelector("#studio-ops-caption");
+    if (captionEl) {
+      state.postCaption = captionEl.value;
+      state.postCaptionEdited = true;
+    }
+    const captionFocused = Boolean(captionEl && document.activeElement === captionEl);
+    const captionStart = captionFocused ? captionEl.selectionStart : 0;
+    const captionEnd = captionFocused ? captionEl.selectionEnd : 0;
     const prevThread = host.querySelector("#studio-ops-thread");
     const prevScroll = prevThread ? prevThread.scrollTop : 0;
     const stickToBottom = Boolean(state.stickChatBottom) || threadNearBottom(prevThread);
@@ -1520,6 +1723,13 @@
       }
     } else if (stage) {
       stage.scrollTop = prevStageScroll;
+    }
+    if (state.view === "post" && captionFocused) {
+      const nextCaption = host.querySelector("#studio-ops-caption");
+      if (nextCaption) {
+        nextCaption.focus();
+        try { nextCaption.setSelectionRange(captionStart, captionEnd); } catch { /* ignore */ }
+      }
     }
   }
 
@@ -1748,10 +1958,11 @@
       const watchBtn = previewUrl
         ? `<button type="button" class="ghost studio-ops-watch studio-ops-video-pick-watch" data-post-watch data-phone-open aria-label="Watch ${escapeAttr(clip.title || "video")}"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3.1 1.7v8.6L10.2 6z" fill="currentColor"/></svg>Watch</button>`
         : "";
+      const editBtn = `<button type="button" class="amber-btn studio-ops-edit-video studio-ops-video-pick-edit" data-edit-video="${escapeAttr(clip.workspaceId || clip.id || "")}">Edit Video</button>`;
       return `<div class="studio-ops-video-pick${on ? " is-on" : ""}" role="button" tabindex="0" data-post-clip="${escapeAttr(clip.id)}" data-phone-preview="${escapeAttr(previewUrl)}" data-phone-download="${escapeAttr(downloadUrl)}" data-phone-title="${escapeAttr(clip.title || "Video")}" data-phone-mime="${escapeAttr(mime)}" data-phone-clip="${escapeAttr(clip.workspaceId || clip.id || "")}">
         <span class="studio-ops-video-pick-media">${media}</span>
         <strong>${escapeHtml(clip.title)}</strong>
-        ${watchBtn}
+        <span class="studio-ops-video-pick-actions">${watchBtn}${editBtn}</span>
       </div>`;
     }).join("") || `<p class="studio-ops-empty">${collectClips({ allowEmpty: true }).some((clip) => clip && clip.id !== TEXT_POST_ID) ? "Every finished video is already posted or scheduled." : "No finished videos yet. Drop a raw clip in Video Edit Chat first."}</p>`;
     const group = state.socials?.groups?.[state.postAccountGroup] || {};
@@ -1778,6 +1989,19 @@
           <h3>2. Video</h3>
           <div class="studio-ops-video-grid" id="studio-ops-video-picks">${videoCards}</div>
         </section>` : ""}
+        ${showRest && state.postClipId ? `<section class="studio-ops-step studio-ops-caption-box">
+          <div class="studio-ops-caption-head">
+            <h3>Caption / Description</h3>
+            ${state.postClipId !== TEXT_POST_ID ? `<button type="button" class="amber-btn studio-ops-edit-video" data-edit-video="${escapeAttr(clipRecordId(currentPostClip()) || state.postClipId)}">Edit Video</button>` : ""}
+          </div>
+          <label class="meta studio-ops-caption-edit">Caption
+            <textarea id="studio-ops-caption">${escapeHtml(ensurePostCaption())}</textarea>
+          </label>
+          <div class="studio-ops-caption-actions">
+            <button type="button" class="amber-btn" id="studio-ops-save-caption">Save</button>
+            <span class="meta" id="studio-ops-caption-note">${escapeHtml(state.clipCaptionNote || "Edit the caption, then Save. Submit uses this text.")}</span>
+          </div>
+        </section>` : ""}
         ${showSocials ? `<section class="studio-ops-step">
           <h3>3. Socials</h3>
           <div class="studio-ops-platform-grid" id="studio-ops-platform-picks">${platformBoxes}</div>
@@ -1796,9 +2020,6 @@
               <input type="time" id="studio-ops-time" value="${escapeAttr(state.postTime || "")}">
             </label>
           </div>
-          <label class="meta studio-ops-caption-edit">Caption
-            <textarea id="studio-ops-caption">${escapeHtml(ensurePostCaption())}</textarea>
-          </label>
           <button type="button" class="amber-btn studio-ops-submit" id="studio-ops-submit">Submit</button>
           <p class="meta" id="studio-ops-post-note">${escapeHtml(state.notice || "Review the caption, then Submit.")}</p>
         </section>` : ""}
@@ -1846,18 +2067,19 @@
         const clip = unpostedPostClips().find((item) => item.id === clipId) || clipByAnyId(clipId);
         state.postClipId = clipId;
         state.postClipTitle = (clip && clip.title) || clipId;
-        state.postCaptionEdited = false;
-        state.postCaption = autoCaptionForClip(clip || currentPostClip());
+        state.clipCaptionNote = "";
+        state.postCaption = clipCaptionValue(clip || currentPostClip());
+        state.postCaptionEdited = true;
         host.dataset.sig = "";
         renderPanel();
       };
       card.addEventListener("click", (e) => {
-        if (e.target.closest("[data-post-watch], [data-phone-open]")) return;
+        if (e.target.closest("[data-post-watch], [data-phone-open], [data-edit-video]")) return;
         selectClip();
       });
       card.addEventListener("keydown", (e) => {
         if (e.key !== "Enter" && e.key !== " ") return;
-        if (e.target.closest("[data-post-watch], [data-phone-open]")) return;
+        if (e.target.closest("[data-post-watch], [data-phone-open], [data-edit-video]")) return;
         e.preventDefault();
         selectClip();
       });
@@ -1867,6 +2089,14 @@
         e.preventDefault();
         e.stopPropagation();
         openPhonePreview(btn.closest("[data-phone-preview]"));
+      });
+    });
+    host.querySelectorAll("[data-edit-video]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const clip = clipByAnyId(btn.getAttribute("data-edit-video") || "") || currentPostClip();
+        openChatForClip(clip);
       });
     });
     host.querySelectorAll("[data-post-platform]").forEach((btn) => {
@@ -1882,9 +2112,40 @@
       });
     });
     const captionEl = host.querySelector("#studio-ops-caption");
-    if (captionEl) captionEl.addEventListener("input", () => {
-      state.postCaption = captionEl.value;
-      state.postCaptionEdited = true;
+    if (captionEl) {
+      captionEl.addEventListener("input", () => {
+        state.postCaption = captionEl.value;
+        state.postCaptionEdited = true;
+        rememberClipCaption(clipRecordId(currentPostClip()) || state.postClipId, captionEl.value, true);
+      });
+      captionEl.addEventListener("blur", () => {
+        const clipId = clipRecordId(currentPostClip()) || state.postClipId;
+        if (!clipId || clipId === TEXT_POST_ID) return;
+        void saveClipCaption(clipId, captionEl.value).then(() => {
+          const note = host.querySelector("#studio-ops-caption-note");
+          if (note) note.textContent = "Caption saved.";
+        }).catch((err) => {
+          const note = host.querySelector("#studio-ops-caption-note");
+          if (note) note.textContent = (err && err.message) || "Could not save caption.";
+        });
+      });
+    }
+    const saveCaption = host.querySelector("#studio-ops-save-caption");
+    if (saveCaption) saveCaption.addEventListener("click", () => {
+      const field = host.querySelector("#studio-ops-caption");
+      const clipId = clipRecordId(currentPostClip()) || state.postClipId;
+      if (field) {
+        state.postCaption = field.value;
+        state.postCaptionEdited = true;
+      }
+      if (!clipId || clipId === TEXT_POST_ID) return;
+      void saveClipCaption(clipId, (field && field.value) || state.postCaption).then(() => {
+        const note = host.querySelector("#studio-ops-caption-note");
+        if (note) note.textContent = "Caption saved.";
+      }).catch((err) => {
+        const note = host.querySelector("#studio-ops-caption-note");
+        if (note) note.textContent = (err && err.message) || "Could not save caption.";
+      });
     });
     const whenNow = host.querySelector("#studio-ops-when-now");
     if (whenNow) whenNow.addEventListener("click", () => {
@@ -2293,7 +2554,7 @@
         ${chips}
         ${pendingAttachHtml()}
         <form class="studio-ops-composer" id="studio-ops-composer">
-          <textarea id="studio-ops-chat-input" rows="1" placeholder="${escapeAttr(CHAT_PLACEHOLDER)}"${state.uploadBusy ? " disabled" : ""}></textarea>
+          <textarea id="studio-ops-chat-input" rows="1" placeholder="${escapeAttr(state.chatEditPlaceholder && state.chatClipId !== GENERAL_CLIP_ID ? CHAT_EDIT_PLACEHOLDER : CHAT_PLACEHOLDER)}"${state.uploadBusy ? " disabled" : ""}></textarea>
           <input id="studio-ops-attach-input" type="file" accept="${FILE_ACCEPT}" hidden>
           <button type="button" class="ghost studio-ops-attach-btn" id="studio-ops-attach"${state.uploadBusy ? " disabled" : ""} aria-label="Attach video">
             <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M16.5 6.5v9.25a4.25 4.25 0 1 1-8.5 0V6a2.75 2.75 0 1 1 5.5 0v9.25a1.25 1.25 0 1 1-2.5 0V7h-1.5v8.25a2.75 2.75 0 1 0 5.5 0V6a4.25 4.25 0 1 0-8.5 0v9.75a5.75 5.75 0 1 0 11.5 0V6.5H16.5z"/></svg>
@@ -2875,6 +3136,7 @@
       injectHeaderPost();
       injectPostThisVideo();
       injectWatchButtons();
+      injectClipCaptionEditors();
       filterBotSection();
       tidyStudioChrome();
       bindIngestDropzone();
@@ -2937,7 +3199,7 @@
       void hydrate().then(() => {
         tick();
         const panel = document.getElementById("studio-ops-panel");
-        if (panel && state.view && !socialsEditorBusy()) {
+        if (panel && state.view && !socialsEditorBusy() && !panelEditorBusy()) {
           backgroundRenderPanel();
         }
         if (state.view === "chat") {
@@ -2986,7 +3248,7 @@
       void hydrate().then(() => {
         tick();
         const panel = document.getElementById("studio-ops-panel");
-        if (!panel || !state.view || socialsEditorBusy()) return;
+        if (!panel || !state.view || socialsEditorBusy() || panelEditorBusy()) return;
         if (state.phonePreview) return;
         if (state.view === "chat" && panel.contains(document.activeElement)) return;
         backgroundRenderPanel();

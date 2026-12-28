@@ -2932,6 +2932,12 @@ export default {
             method: "PATCH",
             body: { folder: body.folder, updated_by: actor.actor, updated_at: now },
           });
+        } else if (body.action === "caption") {
+          const caption = sanitizeStudioCaption(body.caption);
+          await sbRest(token, `/command_clips?id=eq.${encodeURIComponent(clip.id)}`, {
+            method: "PATCH",
+            body: { caption, updated_by: actor.actor, updated_at: now },
+          });
         } else if (body.action === "cuts") {
           const cutIds = Array.isArray(body.cutIds) ? body.cutIds.map(String).slice(0, 160) : [];
           await sbRest(token, `/command_clips?id=eq.${encodeURIComponent(clip.id)}`, {
