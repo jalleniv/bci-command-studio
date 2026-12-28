@@ -675,25 +675,81 @@
     const clip = selectedChatClip();
     return new Set([state.chatClipId, clip && clip.id, clip && clip.workspaceId].filter(Boolean).map(String));
   }
-  function activeEditJob() {
+  function jobMatchesChatThread(job) {
     const targets = clipTargetsForJob();
+    const target = String(job.target_id || job.targetId || job.payload?.targetId || job.payload?.metadata?.clipId || "");
+    const eventType = String(job.event_type || job.eventType || job.payload?.event || "");
+    return targets.has(target) && (!eventType || eventType === "clip.edit_request" || eventType === "clip.render" || eventType === "clip.ingest");
+  }
+  function matchingEditJobs() {
     const jobs = Array.isArray(state.botJobs) ? state.botJobs : [];
-    const matches = jobs.filter((job) => {
-      const target = String(job.target_id || job.targetId || job.payload?.targetId || job.payload?.metadata?.clipId || "");
-      const eventType = String(job.event_type || job.eventType || job.payload?.event || "");
-      return targets.has(target) && (!eventType || eventType === "clip.edit_request" || eventType === "clip.render" || eventType === "clip.ingest");
-    });
-    return matches[0] || null;
+    return jobs.filter(jobMatchesChatThread);
+  }
+  function activeEditJob() {
+    return matchingEditJobs()[0] || null;
+  }
+  function liveEditJob() {
+    return matchingEditJobs().find((job) => isLiveJobStatus(jobStatusValue(job))) || null;
+  }
+  function botWorkingActive() {
+    if (isAwaitingReply() || state.uploadBusy || liveEditJob()) return true;
+    return Boolean(state.videoWorkActive && state.liveProgressStartedAt)
+      && (Date.now() - state.liveProgressStartedAt) < 120000;
+  }
+  function workingStartedAt() {
+    const job = liveEditJob();
+    return Date.parse((job && (job.created_at || job.createdAt)) || "")
+      || state.liveProgressStartedAt
+      || state.awaitingReplyAt
+      || 0;
+  }
+  function workingElapsedLabel() {
+    const started = workingStartedAt();
+    if (!started) return "";
+    const elapsedSec = Math.max(0, Math.floor((Date.now() - started) / 1000));
+    if (elapsedSec < 1) return "";
+    return Math.floor(elapsedSec / 60) + ":" + String(elapsedSec % 60).padStart(2, "0");
+  }
+  function workingStatusLabel() {
+    if (isAwaitingReply()) {
+      const elapsed = workingElapsedLabel();
+      return elapsed ? "Thinking… · " + elapsed : "Thinking…";
+    }
+    const job = liveEditJob();
+    const eventType = String((job && (job.event_type || job.eventType || job.payload?.event)) || "");
+    const video = Boolean(
+      state.videoWorkActive
+      || state.uploadBusy
+      || (job && (job.payload?.metadata?.videoWork === true || job.payload?.videoWork === true
+        || eventType === "clip.edit_request" || eventType === "clip.render" || eventType === "clip.ingest"))
+    );
+    const base = video ? "Working on your video…" : "Working on it…";
+    return [base, workingElapsedLabel()].filter(Boolean).join(" · ");
+  }
+  function chatWorkNeedsPoll() {
+    return Boolean(isAwaitingReply() || state.uploadBusy || state.videoWorkActive || liveEditJob());
+  }
+  function jobTimeMs(job) {
+    return Date.parse((job && (job.updated_at || job.updatedAt || job.created_at || job.createdAt)) || "") || 0;
+  }
+  function currentThreadJobSettled() {
+    const job = activeEditJob();
+    if (!job || liveEditJob()) return false;
+    const status = jobStatusValue(job);
+    if (!isDoneJobStatus(status) && !isFailedJobStatus(status)) return false;
+    const at = jobTimeMs(job);
+    if (state.liveProgressStartedAt && at && at + 2000 < state.liveProgressStartedAt) return false;
+    return true;
   }
   function liveProgressModel(thread) {
-    const job = activeEditJob();
+    const job = liveEditJob() || activeEditJob();
     const lastBot = [...(thread || [])].reverse().find((msg) => msg && msg.role === "bot");
     const jobStatus = jobStatusValue(job);
     const clip = selectedChatClip();
     const clipReady = clipStatusLabel(clip) === "Ready";
     const eventType = String((job && (job.event_type || job.eventType || job.payload?.event)) || "");
-    const jobVideoWork = Boolean(job) && (eventType === "clip.render" || eventType === "clip.ingest" || job.payload?.metadata?.videoWork === true || job.payload?.videoWork === true);
-    const optimisticLive = Boolean(state.videoWorkActive && state.liveProgressStartedAt) && (Date.now() - state.liveProgressStartedAt) < 120000 && !isDoneJobStatus(jobStatus) && !isFailedJobStatus(jobStatus);
+    const jobVideoWork = Boolean(job) && (eventType === "clip.edit_request" || eventType === "clip.render" || eventType === "clip.ingest" || job.payload?.metadata?.videoWork === true || job.payload?.videoWork === true);
+    const optimisticLive = Boolean(state.videoWorkActive && state.liveProgressStartedAt) && (Date.now() - state.liveProgressStartedAt) < 120000 && !currentThreadJobSettled();
     const live = (jobVideoWork && isLiveJobStatus(jobStatus)) || optimisticLive;
     const started = live
       ? (Date.parse((job && (job.created_at || job.createdAt)) || "") || state.liveProgressStartedAt || 0)
@@ -1672,6 +1728,9 @@
       stableMediaKey(clipPreviewUrl(currentPostClip())),
       liveProgressModel(thread).live ? "1" : "0",
       isAwaitingReply() ? "1" : "0",
+      botWorkingActive() ? "1" : "0",
+      isAwaitingReply() ? "thinking" : (botWorkingActive() ? "working" : ""),
+      String((liveEditJob() && (liveEditJob().id || liveEditJob().status || liveEditJob().status_detail)) || ""),
       String((state.botJobs && state.botJobs[0] && (state.botJobs[0].status || state.botJobs[0].progress)) || ""),
     ].join("|");
     if (host.dataset.view === state.view && host.dataset.sig === signature && host.innerHTML) return;
@@ -2466,12 +2525,37 @@
     </div>`;
   }
   function typingHtml() {
-    if (!isAwaitingReply()) return "";
-    return `<div class="studio-ops-bubble bot studio-ops-typing" id="studio-ops-typing" aria-live="polite">
+    if (!botWorkingActive()) return "";
+    return `<div class="studio-ops-bubble bot studio-ops-typing studio-ops-working" id="studio-ops-working" aria-live="polite">
+      <span class="studio-ops-working-bot" aria-hidden="true">
+        <svg viewBox="0 0 32 32" width="22" height="22">
+          <rect x="7" y="10" width="18" height="14" rx="5" fill="#0a3340" stroke="#5eead4" stroke-width="1.6"/>
+          <circle cx="13" cy="17" r="1.7" fill="#f0b429"/>
+          <circle cx="19" cy="17" r="1.7" fill="#f0b429"/>
+          <path d="M16 6.5v3.6" stroke="#5eead4" stroke-width="1.6" stroke-linecap="round"/>
+          <circle cx="16" cy="5.4" r="1.5" fill="#f0b429"/>
+          <path d="M12.2 21.4h7.6" stroke="#5eead4" stroke-width="1.4" stroke-linecap="round"/>
+        </svg>
+      </span>
       <span class="studio-ops-typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-      Command Studio is typing…
+      <span class="studio-ops-working-label">${escapeHtml(workingStatusLabel())}</span>
       <span class="meta">Command Studio</span>
     </div>`;
+  }
+  function paintWorkingIndicator() {
+    const row = document.getElementById("studio-ops-working");
+    if (!botWorkingActive()) {
+      if (row) row.remove();
+      return;
+    }
+    const label = row && row.querySelector(".studio-ops-working-label");
+    if (label) label.textContent = workingStatusLabel();
+    const pill = document.querySelector("#studio-ops-live-toggle span");
+    if (pill && (state.liveProgressStartedAt || state.uploadBusy || liveEditJob())) {
+      const thread = threadForClipId(state.chatClipId);
+      const step = liveStepLabel(liveProgressModel(thread)) || "Working";
+      pill.textContent = step + " · " + liveElapsedLabel();
+    }
   }
   function autosizeChatInput(input) {
     if (!input) return;
@@ -2855,15 +2939,23 @@
   }
   function startLiveProgress() {
     stopLiveProgress();
-    if (state.view !== "chat" || document.hidden) return;
+    if (state.view !== "chat" || document.hidden || !chatWorkNeedsPoll()) return;
     const cadence = isAwaitingReply() ? 1500 : 3000;
     livePollTimer = window.setInterval(() => { void refreshChatHistory(); }, cadence);
     liveTickTimer = window.setInterval(() => {
       if (state.awaitingReplyAt && !isAwaitingReply()) {
         state.awaitingReplyAt = 0;
-        startLiveProgress();
+        if (chatWorkNeedsPoll()) startLiveProgress();
+        else stopLiveProgress();
         refreshChatPanel();
+        return;
       }
+      if (!chatWorkNeedsPoll()) {
+        stopLiveProgress();
+        refreshChatPanel();
+        return;
+      }
+      paintWorkingIndicator();
     }, 1000);
   }
   async function refreshChatHistory() {
@@ -2897,17 +2989,26 @@
     if (state.awaitingReplyAt && threadHasBotReplySince(thread, state.awaitingReplyAt)) {
       state.awaitingReplyAt = 0;
     }
-    const model = liveProgressModel(thread);
-    if (!model.live) {
-      state.liveProgressStartedAt = 0;
-      if (!isAwaitingReply()) state.videoWorkActive = false;
+    if (!liveEditJob() && !isAwaitingReply()) {
+      const timedOut = Boolean(state.liveProgressStartedAt) && (Date.now() - state.liveProgressStartedAt) >= 120000;
+      if (currentThreadJobSettled() || !state.videoWorkActive || timedOut) {
+        state.liveProgressStartedAt = 0;
+        state.videoWorkActive = false;
+      }
     }
     const panel = document.getElementById("studio-ops-panel");
     if (panel && state.view === "chat" && !state.uploadBusy) {
       backgroundRenderPanel();
     }
-    if (state.view === "chat" && (!livePollTimer || isAwaitingReply())) startLiveProgress();
-    if (state.view !== "chat") stopLiveProgress();
+    if (state.view === "chat") {
+      if (chatWorkNeedsPoll()) {
+        if (!livePollTimer || isAwaitingReply()) startLiveProgress();
+      } else {
+        stopLiveProgress();
+      }
+    } else {
+      stopLiveProgress();
+    }
   }
 
   async function sendEdit(host) {
