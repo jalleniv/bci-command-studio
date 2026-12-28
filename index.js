@@ -1542,6 +1542,62 @@ function founderFromActor(actor) {
   return FOUNDER_PROFILES.find((founder) => founder.email === email || name.includes(founder.first.toLowerCase()) || name.includes(founder.name.toLowerCase())) || null;
 }
 
+function founderFromUploader(value) {
+  const raw = String(value || "").trim().toLowerCase();
+  if (!raw) return null;
+  const byEmail = FOUNDER_PROFILES.find((founder) => founder.email === raw);
+  if (byEmail) return byEmail;
+  const mapped = FOUNDER_NAMES[raw];
+  if (mapped) return founderFromActor({ displayName: mapped, actor: mapped });
+  return FOUNDER_PROFILES.find((founder) => raw === founder.first.toLowerCase() || raw.includes(founder.name.toLowerCase())) || null;
+}
+
+function requestedFounder(message, hint = {}) {
+  const text = String(message || "");
+  const named = FOUNDER_PROFILES.find((founder) => new RegExp(`\\b${founder.first}\\b`, "i").test(text));
+  if (named) return named;
+  if (/\b(me|my|myself)\b/i.test(text)) {
+    return founderFromActor({
+      email: hint.actorEmail || hint.actor?.email,
+      displayName: hint.actorName || hint.actor?.displayName || hint.actor?.actor,
+      actor: hint.actorName || hint.actor?.actor,
+    });
+  }
+  return null;
+}
+
+function clipIdentityText(clip, hint = {}) {
+  const visual = clipVisual(clip, hint);
+  return normalizeLookupText([
+    clip?.title,
+    clip?.caption,
+    clip?.filename,
+    clip?.folder,
+    clip?.auto_sorted_reason,
+    clip?.notes,
+    visual.description,
+    visual.people.join(" "),
+  ].filter(Boolean).join(" "));
+}
+
+function clipNamesFounder(clip, founder, hint = {}) {
+  if (!founder) return false;
+  const text = clipIdentityText(clip, hint);
+  const visual = clipVisual(clip, hint);
+  return text.includes(founder.first.toLowerCase())
+    || text.includes(normalizeLookupText(founder.name))
+    || visual.people.some((name) => String(name || "").toLowerCase().includes(founder.first.toLowerCase()));
+}
+
+function clipBelongsToFounder(clip, founder, hint = {}) {
+  if (!founder) return false;
+  if (clipNamesFounder(clip, founder, hint)) return true;
+  const namesOtherFounder = FOUNDER_PROFILES.some((other) => other.id !== founder.id && clipNamesFounder(clip, other, hint));
+  if (namesOtherFounder) return false;
+  const uploader = founderFromUploader(clip?.created_by) || founderFromUploader(clip?.updated_by);
+  return Boolean(uploader && uploader.id === founder.id);
+}
+
 function isLookupFollowUp(message) {
   const text = String(message || "").trim();
   if (!text) return false;
@@ -1603,6 +1659,8 @@ function clipSearchText(clip, hint = {}) {
     clip?.auto_sorted_reason,
     clip?.notes,
     clip?.created_by,
+    clip?.updated_by,
+    founderFromUploader(clip?.created_by)?.name,
     clipMediaType(clip),
     visual.description,
     visual.people.join(" "),
@@ -1716,6 +1774,15 @@ function resolveLibraryLookup(message, clips, hint = {}) {
   }
   const wanted = requestedMediaType(lookupText);
   const typed = wanted ? list.filter((clip) => clipMediaType(clip) === wanted) : list;
+  const founder = requestedFounder(lookupText, hint);
+  if (founder) {
+    const owned = typed.filter((clip) => clipBelongsToFounder(clip, founder, hint));
+    const named = owned.filter((clip) => clipNamesFounder(clip, founder, hint));
+    if (named.length === 1) return { match: named[0], alternatives: [], reason: "founder-named", lookupText };
+    if (named.length > 1) return { match: null, alternatives: named.slice(0, 8), reason: "ambiguous", lookupText };
+    if (owned.length === 1) return { match: owned[0], alternatives: [], reason: "founder-upload", lookupText };
+    return { match: null, alternatives: (owned.length ? owned : list).slice(0, 8), reason: owned.length ? "ambiguous" : "none", lookupText };
+  }
   if (wanted && typed.length === 1 && (!lookupQueryFromMessage(lookupText, hint) || /^(photo|video|image|clip|picture)s?$/.test(lookupQueryFromMessage(lookupText, hint)))) {
     return { match: typed[0], alternatives: [], reason: "only-one", lookupText };
   }
@@ -1727,7 +1794,7 @@ function resolveLibraryLookup(message, clips, hint = {}) {
     .replace(/\b(video|videos|clip|clips|reel|photo|photos|image|images|picture|pic|still|media|library)\b/g, " ")
     .replace(/\s+/g, " ")
     .trim() || normalizeLookupText(hint.clipTitle);
-  const ranked = list
+  const ranked = typed
     .map((clip) => ({ clip, score: scoreLibraryClip(clip, query, lookupText, hint) }))
     .sort((a, b) => b.score - a.score);
   const best = ranked[0];
@@ -1831,13 +1898,10 @@ function fallbackStudioChatReply({ actor, message, intent, attached, library, vi
     }
     if (attached) {
       const caption = String(attached.caption || "").trim();
-      const extra = Array.isArray(alternatives) && alternatives.length
-        ? ` Close ones: ${alternatives.map((clip) => clip.title).filter(Boolean).join(", ")}.`
-        : "";
       if (CAPTION_LOOKUP_RE.test(String(message || "")) && caption) {
-        return `Here's ${attached.title}. Caption: ${caption}${extra}`;
+        return `Here's ${attached.title}. Caption: ${caption}`;
       }
-      return `Here's ${attached.title}.${extra}`;
+      return `Here's ${attached.title}.`;
     }
     if (!titles.length) return `I don't see that file yet, ${name}. Drop a photo or video in Video Edit Chat and I'll pull it up.`;
     return `I couldn't match that exactly.${libraryLine} Tell me which title to open.`;
@@ -1950,12 +2014,6 @@ function ensureHelpfulStudioReply(text, { intent, attached, library, alternative
     const titles = libraryTitles(library);
     if (titles.length && titles.some((title) => !reply.includes(title))) {
       reply = sanitizeStudioChatReply(`${reply} Right now the library has: ${titles.join(", ")}.`);
-    }
-  }
-  if (attached && Array.isArray(alternatives) && alternatives.length) {
-    const extra = alternatives.map((clip) => clip.title).filter(Boolean);
-    if (extra.length && !extra.some((title) => reply.includes(title))) {
-      reply = sanitizeStudioChatReply(`${reply} Close ones: ${extra.join(", ")}.`);
     }
   }
   return reply;
@@ -2208,13 +2266,6 @@ async function writeStudioEdit(token, actor, request, env, ctx) {
   const intent = classifyStudioChatIntent(message, { rawUpload, thread });
   const videoWork = intent === "edit";
   const assignedBots = parallelEditBots(videoWork ? "working" : "ready");
-  if (intent === "lookup" && /\b(me|joe|samuel|casey|person|people|talking|photo|video)\b/i.test(message) && library.some((clip) => clipNeedsVisualTag(clip, current.visuals))) {
-    const tagged = await tagLibraryVisuals(env, token, library, current.visuals, { limit: 3 });
-    if (tagged.changed) {
-      current.visuals = tagged.visuals;
-      library = tagged.library;
-    }
-  }
   const lookup = intent === "lookup"
     ? resolveLibraryLookup(message, library, {
       clipId,
