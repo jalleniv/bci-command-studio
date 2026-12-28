@@ -598,21 +598,6 @@
     state.clipCaptionNote = "Caption saved.";
     return caption;
   }
-  function captionEditorHtml(clip, opts) {
-    const id = clipRecordId(clip);
-    if (!id || id === GENERAL_CLIP_ID || id === TEXT_POST_ID) return "";
-    const fieldId = (opts && opts.fieldId) || ("studio-ops-clip-caption-" + id);
-    const note = (opts && opts.note) || "";
-    return `<div class="studio-ops-card-caption" data-caption-clip="${escapeAttr(id)}">
-      <label class="meta">Caption / Description
-        <textarea id="${escapeAttr(fieldId)}" data-caption-input="${escapeAttr(id)}" rows="3">${escapeHtml(clipCaptionValue(clip))}</textarea>
-      </label>
-      <div class="studio-ops-caption-actions">
-        <button type="button" class="amber-btn studio-ops-caption-save" data-caption-save="${escapeAttr(id)}">Save</button>
-        ${note ? `<span class="meta studio-ops-caption-note">${escapeHtml(note)}</span>` : ""}
-      </div>
-    </div>`;
-  }
   function bindCaptionEditor(root) {
     if (!root) return;
     root.querySelectorAll("[data-caption-input]").forEach((input) => {
@@ -773,11 +758,11 @@
         || (label === "Cutting & Captions" && step === "Rendering");
       return `<li class="${current ? "is-current" : ""}${done ? " is-done" : ""}">${escapeHtml(label)}</li>`;
     }).join("");
-    const bots = (model.bots || []).map((bot) => `<div class="studio-ops-bot-lane${model.live || state.uploadBusy ? " is-working" : ""}">
+    const bots = open ? (model.bots || []).map((bot) => `<div class="studio-ops-bot-lane${model.live || state.uploadBusy ? " is-working" : ""}">
         <strong>${escapeHtml(bot.name)}</strong>
         <em>${escapeHtml(bot.role || MARKETING_BOT_LANES[bot.name] || "")}</em>
         <i>${escapeHtml(bot.status || "working")}</i>
-      </div>`).join("");
+      </div>`).join("") : "";
     return `<div class="studio-ops-live-progress${open ? " is-expanded" : ""}" id="studio-ops-live-progress">
       <button type="button" class="studio-ops-status-pill${model.live || state.uploadBusy ? " is-live" : ""}" id="studio-ops-live-toggle" aria-expanded="${open ? "true" : "false"}">
         <i></i><span>${escapeHtml(step)}${model.showTimer || state.uploadBusy ? " · " + escapeHtml(liveElapsedLabel()) : ""}</span>
@@ -785,7 +770,7 @@
       </button>
       <div class="studio-ops-live-drawer" id="studio-ops-live-drawer"${open ? "" : " hidden"}>
         <ol class="studio-ops-live-steps">${steps}</ol>
-        <div class="studio-ops-bot-lanes">${bots}</div>
+        ${open ? `<div class="studio-ops-bot-lanes">${bots}</div>` : ""}
       </div>
     </div>`;
   }
@@ -1039,10 +1024,11 @@
     const isImage = mime.startsWith("image/");
     const media = isImage
       ? `<img class="studio-ops-video-media" src="${escapeAttr(video.url)}" alt="${escapeAttr(video.title || "Video")}">`
-      : `<video class="studio-ops-video-media" src="${escapeAttr(video.url)}" playsinline preload="metadata" controlslist="nofullscreen"></video>`;
+      : `<video class="studio-ops-video-media" src="${escapeAttr(video.url)}" playsinline muted preload="auto" controlslist="nofullscreen"></video>`;
     return `<div class="studio-ops-video-card${compact ? " is-compact" : ""}" data-phone-preview="${escapeAttr(video.url)}" data-phone-download="${escapeAttr(video.downloadUrl || video.url)}" data-phone-title="${escapeAttr(video.title || "Video")}" data-phone-mime="${escapeAttr(mime)}" data-phone-clip="${escapeAttr(video.clipId || "")}">
       <div class="studio-ops-video-hit" data-phone-open role="button" tabindex="0" aria-label="Watch video">
         ${media}
+        <span class="studio-ops-video-play" aria-hidden="true">▶</span>
       </div>
       ${video.caption ? `<p class="studio-ops-video-caption">${escapeHtml(video.caption)}</p>` : ""}
       <div class="studio-ops-video-actions">
@@ -1274,8 +1260,11 @@
   }
   function studioWatchCardFromEvent(e) {
     if (!e.target || !e.target.closest) return null;
-    if (e.target.closest(".studio-ops-chat-this, .studio-ops-post-this, .studio-ops-watch-this, .studio-ops-edit-video, .studio-ops-card-caption, .studio-ops-caption-save, a, select, input, textarea, label, button")) return null;
-    return e.target.closest(".library-mosaic .library-card, .library-grid .library-card, .ingest-layout .clip-row, .ingest-layout .mini-card, .cutting-layout .cut-card, .cutting-layout .clip-slot, .desk-preview");
+    if (e.target.closest(".studio-ops-chat-this, .studio-ops-post-this, .studio-ops-watch-this, .studio-ops-edit-video, .studio-ops-card-caption, .studio-ops-caption-save, a, select, input, textarea, label")) return null;
+    const card = e.target.closest(".library-mosaic .library-card, .library-grid .library-card, .ingest-layout .clip-row, .ingest-layout .mini-card, .cutting-layout .cut-card, .cutting-layout .clip-slot, .desk-preview");
+    const nestedButton = e.target.closest("button");
+    if (nestedButton && nestedButton !== card) return null;
+    return card;
   }
   function bindStudioWatchClicks() {
     if (document.documentElement.dataset.studioWatchBound === "1") return;
@@ -1342,29 +1331,7 @@
   }
 
   function injectClipCaptionEditors() {
-    if (captionEditorBusy()) return;
-    const cards = document.querySelectorAll(".library-mosaic .library-card, .library-grid .library-card, .ingest-layout .clip-row, .cutting-layout .cut-card");
-    cards.forEach((card) => {
-      if (card.hidden || card.style.visibility === "hidden" || card.style.display === "none") return;
-      const clip = clipFromStudioCard(card);
-      if (!clip || !clipRecordId(clip)) return;
-      let box = card.querySelector(":scope > .studio-ops-card-caption");
-      const id = clipRecordId(clip);
-      if (!box) {
-        card.insertAdjacentHTML("beforeend", captionEditorHtml(clip));
-        box = card.querySelector(":scope > .studio-ops-card-caption");
-      } else {
-        box.setAttribute("data-caption-clip", id);
-        const input = box.querySelector("[data-caption-input]");
-        const save = box.querySelector("[data-caption-save]");
-        if (input) {
-          input.setAttribute("data-caption-input", id);
-          if (document.activeElement !== input && !state.clipCaptionDirty[id]) input.value = clipCaptionValue(clip);
-        }
-        if (save) save.setAttribute("data-caption-save", id);
-      }
-      bindCaptionEditor(card);
-    });
+    document.querySelectorAll(".library-card > .studio-ops-card-caption, .cut-card > .studio-ops-card-caption, .clip-row > .studio-ops-card-caption").forEach((box) => box.remove());
   }
 
   async function hydrate() {
@@ -1414,6 +1381,7 @@
 
   function setOpsView(view, clip) {
     if (view !== state.view) state.notice = "";
+    if (view !== "chat") state.botDetailsOpen = false;
     state.view = view;
     if (clip && clip.id) {
       state.postClipId = clip.id;
@@ -1707,6 +1675,7 @@
     bindPanel(host);
     if (state.view === "chat") {
       bindChat(host);
+      paintChatVideos(host);
       const threadEl = host.querySelector("#studio-ops-thread");
       if (threadEl) {
         threadEl.scrollTop = stickToBottom ? threadEl.scrollHeight : prevScroll;
@@ -1803,13 +1772,12 @@
   function injectViewHelper(selector, text) {
     if (state.view) return;
     const host = document.querySelector(selector);
-    if (!host || host.querySelector(":scope > .studio-ops-helper")) return;
+    if (!host || host.querySelector(".studio-ops-helper")) return;
     const helper = document.createElement("p");
     helper.className = "studio-ops-helper";
     helper.textContent = text;
     const heading = host.querySelector("h2, h3");
-    if (heading && heading.nextSibling) host.insertBefore(helper, heading.nextSibling);
-    else if (heading) heading.after(helper);
+    if (heading) heading.insertAdjacentElement("afterend", helper);
     else host.insertBefore(helper, host.firstChild);
   }
 
@@ -2573,6 +2541,21 @@
     const when = formatChatTime(msg.createdAt);
     const video = messageVideo(msg);
     return `<div class="studio-ops-bubble ${role}">${escapeHtml(msg.message || "")}${video ? videoCardHtml(video) : ""}<span class="meta">${escapeHtml(who)}${when ? " · " + escapeHtml(when) : ""}</span></div>`;
+  }
+
+  function paintChatVideos(host) {
+    (host || document).querySelectorAll("video.studio-ops-video-media").forEach((video) => {
+      if (video.dataset.paintBound === "1") return;
+      video.dataset.paintBound = "1";
+      const paint = () => {
+        try {
+          if (video.readyState >= 1 && video.currentTime < 0.05) video.currentTime = 0.1;
+        } catch {}
+      };
+      video.addEventListener("loadedmetadata", paint);
+      video.addEventListener("loadeddata", paint);
+      if (video.readyState >= 1) paint();
+    });
   }
 
   function bindChat(host) {
