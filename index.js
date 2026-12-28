@@ -623,6 +623,132 @@ async function signStorageUrls(token, paths, expiresIn = 3600) {
   return map;
 }
 
+const PLAYBACK_SIGN_TTL_SEC = 3600;
+
+function storagePathFromMediaUrl(url) {
+  const raw = String(url || "").trim();
+  if (!raw) return "";
+  try {
+    const parsed = new URL(raw, "https://command.bcicapital.io");
+    const path = decodeURIComponent(parsed.pathname || "");
+    const markers = [
+      `/storage/v1/object/sign/${BUCKET}/`,
+      `/storage/v1/object/authenticated/${BUCKET}/`,
+      `/storage/v1/object/public/${BUCKET}/`,
+      `/object/sign/${BUCKET}/`,
+      `/object/authenticated/${BUCKET}/`,
+      `/object/public/${BUCKET}/`,
+    ];
+    for (const marker of markers) {
+      const idx = path.indexOf(marker);
+      if (idx >= 0) return path.slice(idx + marker.length).replace(/^\/+/, "");
+    }
+  } catch {
+    // stored values that are not URLs cannot be re-signed from the path
+  }
+  return "";
+}
+
+function clipPlaybackPath(clip, preferRendered = true) {
+  if (!clip) return "";
+  if (preferRendered && clip.render_path) return String(clip.render_path);
+  return String(clip.storage_path || clip.render_path || "");
+}
+
+function clipsByIdMap(clips) {
+  const map = new Map();
+  for (const clip of Array.isArray(clips) ? clips : []) {
+    if (clip?.id) map.set(String(clip.id), clip);
+  }
+  return map;
+}
+
+function collectEditPlaybackPaths(edits, clips) {
+  const clipMap = clipsByIdMap(clips);
+  const paths = [];
+  const threads = edits && typeof edits === "object" ? Object.values(edits) : [];
+  for (const thread of threads) {
+    for (const msg of Array.isArray(thread) ? thread : []) {
+      if (!msg || typeof msg !== "object") continue;
+      const storedPath = storagePathFromMediaUrl(msg.videoUrl || msg.editedUrl || "");
+      if (storedPath) paths.push(storedPath);
+      const clip = clipMap.get(String(msg.videoClipId || "").trim());
+      const clipPath = clipPlaybackPath(clip, true);
+      if (clipPath) paths.push(clipPath);
+    }
+  }
+  return paths;
+}
+
+function applyFreshEditPlaybackUrls(edits, signedMap, clips) {
+  const clipMap = clipsByIdMap(clips);
+  const next = {};
+  for (const [threadId, thread] of Object.entries(edits && typeof edits === "object" ? edits : {})) {
+    next[threadId] = (Array.isArray(thread) ? thread : []).map((msg) => {
+      if (!msg || typeof msg !== "object") return msg;
+      const stored = String(msg.videoUrl || msg.editedUrl || "").trim();
+      const clip = clipMap.get(String(msg.videoClipId || "").trim());
+      const path = clipPlaybackPath(clip, true) || storagePathFromMediaUrl(stored);
+      const fresh = path ? signedMap.get(path) || "" : "";
+      if (!fresh) return { ...msg };
+      return { ...msg, videoUrl: fresh, editedUrl: fresh };
+    });
+  }
+  return next;
+}
+
+async function refreshEditsPlaybackUrls(token, edits, clips) {
+  const library = Array.isArray(clips) ? clips : await loadChatLibrary(token);
+  const paths = collectEditPlaybackPaths(edits, library);
+  const signedMap = await signStorageUrls(token, paths, PLAYBACK_SIGN_TTL_SEC);
+  return applyFreshEditPlaybackUrls(edits, signedMap, library);
+}
+
+async function studioStateWithFreshPlayback(token, state) {
+  const current = state && typeof state === "object" ? state : defaultStudioState();
+  try {
+    const edits = await refreshEditsPlaybackUrls(token, current.edits || {}, null);
+    return { ...current, edits };
+  } catch {
+    return current;
+  }
+}
+
+async function resolvePlaybackUrl(token, { clipId, mediaUrl, variant } = {}) {
+  const requestedId = String(clipId || "").trim();
+  const storedUrl = String(mediaUrl || "").trim();
+  const preferRendered = variant !== "raw";
+  let clip = null;
+  if (requestedId && requestedId !== "general-new-video" && requestedId !== "text-link-post" && requestedId !== "studio-video") {
+    clip = await readClipRow(token, requestedId);
+    if (!clip) {
+      try {
+        const rows = await sbRest(token, "/command_clips?select=id,title,mime,storage_path,render_path,status&order=created_at.desc");
+        clip = (Array.isArray(rows) ? rows : []).find((row) => clipSlugFromTitle(row?.title) === requestedId) || null;
+      } catch {
+        clip = null;
+      }
+    }
+  }
+  const path = clipPlaybackPath(clip, preferRendered) || storagePathFromMediaUrl(storedUrl);
+  if (!path) {
+    return { ok: false, status: 404, error: "Video file not found" };
+  }
+  const signed = await signStorageUrls(token, [path], PLAYBACK_SIGN_TTL_SEC);
+  const url = signed.get(path) || "";
+  if (!url) return { ok: false, status: 404, error: "Video file not found" };
+  const downloadName = `${(clip && clip.id) || "video"}${preferRendered && clip?.render_path ? "-edited" : ""}.mp4`;
+  return {
+    ok: true,
+    clipId: (clip && clip.id) || requestedId || "",
+    title: (clip && clip.title) || "Video",
+    mime: (clip && clip.mime) || "",
+    path,
+    url,
+    downloadUrl: `${url}&download=${encodeURIComponent(downloadName)}`,
+  };
+}
+
 async function loadWorkspace(token, actor) {
   const [items, rules, clips, winners, checklist, bots, outcomes, lessons, versions, botConn, jobs] =
     await Promise.all([
@@ -1641,7 +1767,7 @@ function normalizeBotJobStatus(status) {
 }
 
 async function readStudioEdits(token, actor, url) {
-  const state = await loadStudioState(token);
+  const state = await studioStateWithFreshPlayback(token, await loadStudioState(token));
   const clipId = String(url.searchParams.get("clipId") || "").trim();
   const thread = clipId ? (state.edits[clipId] || []) : state.edits;
   return json({ thread, edits: state.edits, me: actor });
@@ -2019,7 +2145,8 @@ async function handleBotEdits(request, env, url, path, method) {
   if (!bot.ok) return bot.response;
 
   if (path === "/api/bot/edits" && method === "GET") {
-    const state = await loadStudioStateForBot(bot.token, bot.payload, env);
+    const token = botDbToken(env);
+    const state = await studioStateWithFreshPlayback(token, await loadStudioStateForBot(bot.token, bot.payload, env));
     const clipId = String(url.searchParams.get("clipId") || "").trim();
     const thread = clipId ? (state.edits[clipId] || []) : state.edits;
     return json({ thread, edits: state.edits });
@@ -2621,6 +2748,27 @@ export default {
         return json(await loadWorkspace(token, actor));
       }
 
+      if (method === "GET" && (path === "/api/playback-url" || path === "/api/clips/playback-url")) {
+        const resolved = await resolvePlaybackUrl(token, {
+          clipId: url.searchParams.get("clipId") || "",
+          mediaUrl: url.searchParams.get("url") || "",
+          variant: url.searchParams.get("variant") || "rendered",
+        });
+        if (!resolved.ok) return json({ error: resolved.error || "Video file not found" }, resolved.status || 404);
+        return json(resolved);
+      }
+
+      const clipPlaybackMatch = path.match(/^\/api\/clips\/([a-zA-Z0-9._-]+)\/playback-url$/);
+      if (method === "GET" && clipPlaybackMatch) {
+        const resolved = await resolvePlaybackUrl(token, {
+          clipId: clipPlaybackMatch[1],
+          mediaUrl: url.searchParams.get("url") || "",
+          variant: url.searchParams.get("variant") || "rendered",
+        });
+        if (!resolved.ok) return json({ error: resolved.error || "Video file not found" }, resolved.status || 404);
+        return json(resolved);
+      }
+
       // Direct signed upload URL for clips up to 50 MB (Supabase Free Storage limit)
       if (method === "POST" && path === "/api/clips/upload-url") {
         const body = await request.json().catch(() => ({}));
@@ -3178,7 +3326,7 @@ export default {
 
       // Studio socials, video-edit chat, and post/schedule helpers (additive)
       if (path === "/api/studio/state" && method === "GET") {
-        const state = await loadStudioState(token);
+        const state = await studioStateWithFreshPlayback(token, await loadStudioState(token));
         let botBridge = null;
         let jobs = [];
         try {
@@ -3454,5 +3602,11 @@ export {
   handleBotClipFile,
   signedUploadUrlFromPayload,
   mimeFromUpload,
+  storagePathFromMediaUrl,
+  clipPlaybackPath,
+  collectEditPlaybackPaths,
+  applyFreshEditPlaybackUrls,
+  refreshEditsPlaybackUrls,
+  resolvePlaybackUrl,
 };
 

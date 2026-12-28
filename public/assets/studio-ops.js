@@ -896,7 +896,7 @@
     return (threadEl.scrollHeight - threadEl.scrollTop - threadEl.clientHeight) <= 64;
   }
   function chatRenderLocked() {
-    return Boolean(state.phonePreview && state.phonePreview.url);
+    return Boolean(state.phonePreview);
   }
   function messageVideo(msg) {
     if (!msg) return null;
@@ -935,36 +935,51 @@
   }
   function phonePreviewHtml() {
     const preview = state.phonePreview;
-    if (!preview || !preview.url) return "";
+    if (!preview) return "";
     const isImage = String(preview.mime || "").startsWith("image/");
-    const media = isImage
-      ? `<img class="studio-ops-phone-media" src="${escapeAttr(preview.url)}" alt="${escapeAttr(preview.title || "Video")}">`
-      : `<video class="studio-ops-phone-media" src="${escapeAttr(preview.url)}" controls playsinline preload="metadata" controlslist="nofullscreen"></video>`;
+    let media = `<div class="studio-ops-phone-status">Loading video…</div>`;
+    if (preview.error) {
+      media = `<div class="studio-ops-phone-status is-error">${escapeHtml(preview.error)}<button type="button" class="ghost studio-ops-watch" data-phone-retry>Retry</button></div>`;
+    } else if (!preview.loading && preview.url) {
+      media = isImage
+        ? `<img class="studio-ops-phone-media" src="${escapeAttr(preview.url)}" alt="${escapeAttr(preview.title || "Video")}">`
+        : `<video class="studio-ops-phone-media" src="${escapeAttr(preview.url)}" controls playsinline preload="metadata" controlslist="nofullscreen"></video>`;
+    }
+    const download = preview.url
+      ? `<a class="ghost studio-ops-watch" href="${escapeAttr(preview.downloadUrl || preview.url)}" download="${escapeAttr((preview.title || "video") + ".mp4")}">Download MP4</a>`
+      : "";
     return `<div class="studio-ops-phone-modal" id="studio-ops-phone-modal" role="dialog" aria-modal="true" aria-label="Phone preview">
       <div class="studio-ops-phone-backdrop" data-phone-close></div>
       <div class="studio-ops-phone-dialog">
         <button type="button" class="studio-ops-phone-close" data-phone-close aria-label="Close phone preview">×</button>
         <div class="studio-ops-phone-frame">${media}</div>
-        <div class="studio-ops-phone-actions">
-          <a class="ghost studio-ops-watch" href="${escapeAttr(preview.downloadUrl || preview.url)}" download="${escapeAttr((preview.title || "video") + ".mp4")}">Download MP4</a>
-        </div>
+        <div class="studio-ops-phone-actions">${download}</div>
       </div>
     </div>`;
   }
   function previewFromCard(card) {
-    const clip = clipByAnyId(card.getAttribute("data-phone-clip") || "");
+    const clipId = (card && card.getAttribute && (card.getAttribute("data-phone-clip") || card.getAttribute("data-clip-id"))) || "";
+    const clip = clipByAnyId(clipId) || clipFromStudioCard(card);
     const live = playableMediaUrl(videoUrlForClip(clip));
-    const stored = playableMediaUrl(card.getAttribute("data-phone-preview") || "");
+    const stored = playableMediaUrl((card && card.getAttribute && card.getAttribute("data-phone-preview")) || "");
     const url = live || stored;
-    const downloadUrl = playableMediaUrl(card.getAttribute("data-phone-download") || "")
+    const downloadUrl = playableMediaUrl((card && card.getAttribute && card.getAttribute("data-phone-download")) || "")
       || playableMediaUrl(downloadUrlForClip(clip, url))
       || url;
     return {
       url,
       downloadUrl,
-      title: card.getAttribute("data-phone-title") || (clip && clip.title) || "Video",
-      mime: card.getAttribute("data-phone-mime") || (clip && clip.mime) || "",
+      title: (card && card.getAttribute && card.getAttribute("data-phone-title")) || (clip && clip.title) || "Video",
+      mime: (card && card.getAttribute && card.getAttribute("data-phone-mime")) || (clip && clip.mime) || "",
+      clipId: (clip && (clip.workspaceId || clip.id)) || clipId || "",
+      variant: (clip && clip.renderedUrl) ? "rendered" : "raw",
     };
+  }
+  function clipFromStudioCard(card) {
+    if (!card) return null;
+    const title = ((card.querySelector && card.querySelector("strong") && card.querySelector("strong").textContent) || card.getAttribute("aria-label") || "").trim();
+    if (!title) return selectedClipFromCard(card);
+    return collectClips({ allowEmpty: true }).find((clip) => clip.title.toLowerCase() === title.toLowerCase()) || selectedClipFromCard(card);
   }
   function closePhonePreview() {
     const wasOpen = Boolean(state.phonePreview);
@@ -974,18 +989,17 @@
     document.body.classList.remove("studio-ops-phone-open");
     if (wasOpen && (state.view === "chat" || state.view === "post")) renderPanel();
   }
-  function openPhonePreview(card) {
-    if (!card) return;
-    const preview = previewFromCard(card);
-    if (!preview.url) return;
+  function mountPhonePreview() {
     const existing = document.getElementById("studio-ops-phone-modal");
     if (existing) existing.remove();
-    state.phonePreview = preview;
+    if (!state.phonePreview) return;
     document.body.insertAdjacentHTML("beforeend", phonePreviewHtml());
     document.body.classList.add("studio-ops-phone-open");
     const modal = document.getElementById("studio-ops-phone-modal");
     if (!modal) return;
     modal.querySelectorAll("[data-phone-close]").forEach((el) => el.addEventListener("click", closePhonePreview));
+    const retry = modal.querySelector("[data-phone-retry]");
+    if (retry) retry.addEventListener("click", () => { void loadPhonePreviewMedia(state.phonePreview && state.phonePreview.source); });
     const closeBtn = modal.querySelector(".studio-ops-phone-close");
     if (closeBtn) closeBtn.focus();
     const media = modal.querySelector("video");
@@ -993,8 +1007,90 @@
       media.addEventListener("fullscreenchange", () => {
         if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
       });
+      media.addEventListener("error", () => {
+        if (!state.phonePreview || state.phonePreview.loading) return;
+        state.phonePreview = {
+          ...state.phonePreview,
+          loading: false,
+          error: "This video could not be played. The file may be missing, or the link expired.",
+        };
+        mountPhonePreview();
+      });
       void media.play().catch(() => {});
     }
+  }
+  async function fetchFreshPlayback(source) {
+    const params = new URLSearchParams();
+    if (source && source.clipId) params.set("clipId", source.clipId);
+    if (source && source.url) params.set("url", source.url);
+    if (source && source.variant) params.set("variant", source.variant);
+    const data = await api("/api/playback-url?" + params.toString());
+    if (!data || !data.url) throw new Error((data && data.error) || "Video file not found");
+    return data;
+  }
+  async function loadPhonePreviewMedia(source) {
+    if (!source) return;
+    state.phonePreview = {
+      ...(state.phonePreview || {}),
+      ...source,
+      source,
+      loading: true,
+      error: "",
+    };
+    mountPhonePreview();
+    try {
+      const fresh = await fetchFreshPlayback(source);
+      if (!state.phonePreview) return;
+      state.phonePreview = {
+        ...source,
+        source,
+        url: fresh.url,
+        downloadUrl: fresh.downloadUrl || fresh.url,
+        title: fresh.title || source.title || "Video",
+        mime: fresh.mime || source.mime || "",
+        clipId: fresh.clipId || source.clipId || "",
+        loading: false,
+        error: "",
+      };
+      mountPhonePreview();
+    } catch (err) {
+      if (!state.phonePreview) return;
+      const fallback = playableMediaUrl(source.url || "");
+      if (fallback && !/storage\/v1\/object\/sign\//i.test(fallback)) {
+        state.phonePreview = {
+          ...source,
+          source,
+          url: fallback,
+          downloadUrl: source.downloadUrl || fallback,
+          loading: false,
+          error: "",
+        };
+        mountPhonePreview();
+        return;
+      }
+      state.phonePreview = {
+        ...source,
+        source,
+        url: "",
+        loading: false,
+        error: (err && err.message) || "Video file not found",
+      };
+      mountPhonePreview();
+    }
+  }
+  function openPhonePreview(card) {
+    const source = card && card.getAttribute ? previewFromCard(card) : card;
+    if (!source || (!source.url && !source.clipId)) {
+      state.phonePreview = {
+        title: (source && source.title) || "Video",
+        loading: false,
+        error: "Video file not found",
+        source: source || {},
+      };
+      mountPhonePreview();
+      return;
+    }
+    void loadPhonePreviewMedia(source);
   }
   function bindPhonePreview(host) {
     const root = host || document;
@@ -1002,8 +1098,8 @@
     if (root.dataset) root.dataset.phoneBound = "1";
     root.addEventListener("click", (e) => {
       const opener = e.target.closest && e.target.closest("[data-phone-open]");
-      if (!opener || (root !== document && !root.contains(opener))) return;
-      const card = opener.closest("[data-phone-preview]");
+      if (!opener || (root !== document && root !== document.documentElement && !root.contains(opener))) return;
+      const card = opener.closest("[data-phone-preview]") || opener;
       if (!card) return;
       e.preventDefault();
       e.stopPropagation();
@@ -1012,12 +1108,77 @@
     root.addEventListener("keydown", (e) => {
       if (e.key !== "Enter" && e.key !== " ") return;
       const opener = e.target.closest && e.target.closest("[data-phone-open]");
-      if (!opener || opener.tagName === "BUTTON" || (root !== document && !root.contains(opener))) return;
-      const card = opener.closest("[data-phone-preview]");
+      if (!opener || opener.tagName === "BUTTON" || (root !== document && root !== document.documentElement && !root.contains(opener))) return;
+      const card = opener.closest("[data-phone-preview]") || opener;
       if (!card) return;
       e.preventDefault();
       openPhonePreview(card);
     });
+  }
+  function studioWatchCardFromEvent(e) {
+    if (!e.target || !e.target.closest) return null;
+    if (e.target.closest(".studio-ops-chat-this, .studio-ops-post-this, .studio-ops-watch-this, a, select, input, textarea, label")) return null;
+    return e.target.closest(".library-mosaic .library-card, .library-grid .library-card, .ingest-layout .clip-row, .ingest-layout .mini-card, .cutting-layout .cut-card, .cutting-layout .clip-slot, .desk-preview");
+  }
+  function bindStudioWatchClicks() {
+    if (document.documentElement.dataset.studioWatchBound === "1") return;
+    document.documentElement.dataset.studioWatchBound = "1";
+    bindPhonePreview(document.documentElement);
+    document.addEventListener("click", (e) => {
+      const card = studioWatchCardFromEvent(e);
+      if (!card) return;
+      const clip = clipFromStudioCard(card);
+      if (!clip && !card.querySelector("video, img, .clip-row-thumb") && !(card.getAttribute("aria-label") || "").trim()) return;
+      e.preventDefault();
+      e.stopPropagation();
+      openPhonePreview({
+        url: videoUrlForClip(clip) || "",
+        downloadUrl: downloadUrlForClip(clip, videoUrlForClip(clip)),
+        title: (clip && clip.title) || "Video",
+        mime: (clip && clip.mime) || "",
+        clipId: (clip && (clip.workspaceId || clip.id)) || "",
+        variant: clip && clip.renderedUrl ? "rendered" : "raw",
+      });
+    }, true);
+  }
+  function injectWatchButtons() {
+    const cards = document.querySelectorAll(".library-mosaic .library-card, .library-grid .library-card, .ingest-layout .clip-row, .cutting-layout .cut-card");
+    cards.forEach((card) => {
+      if (card.hidden || card.style.visibility === "hidden" || card.style.display === "none") return;
+      if (card.querySelector(".studio-ops-watch-this")) return;
+      const clip = clipFromStudioCard(card);
+      if (!clip && !card.querySelector("video, img, .clip-row-thumb")) return;
+      card.appendChild(makeCardAction("studio-ops-watch studio-ops-watch-this", "Watch", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        openPhonePreview({
+          url: videoUrlForClip(clip) || "",
+          downloadUrl: downloadUrlForClip(clip, videoUrlForClip(clip)),
+          title: (clip && clip.title) || ((card.querySelector("strong") && card.querySelector("strong").textContent) || "Video"),
+          mime: (clip && clip.mime) || "",
+          clipId: (clip && (clip.workspaceId || clip.id)) || "",
+          variant: clip && clip.renderedUrl ? "rendered" : "raw",
+        });
+      }));
+    });
+    const desk = document.querySelector(".desk-preview");
+    if (desk && !desk.querySelector(".studio-ops-watch-this") && desk.querySelector("video, img")) {
+      const clip = collectClips({ allowEmpty: true }).find((item) => item && (item.renderedUrl || item.rawUrl || item.url)) || null;
+      const selectedTitle = ((document.querySelector(".panel.desk h3, .cutting-layout .panel h3") || {}).textContent || "").trim();
+      const selected = collectClips({ allowEmpty: true }).find((item) => item.title && selectedTitle && item.title.toLowerCase() === selectedTitle.toLowerCase()) || clip;
+      desk.appendChild(makeCardAction("studio-ops-watch studio-ops-watch-this", "Watch in Phone View", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        openPhonePreview({
+          url: videoUrlForClip(selected) || "",
+          downloadUrl: downloadUrlForClip(selected, videoUrlForClip(selected)),
+          title: (selected && selected.title) || "Video",
+          mime: (selected && selected.mime) || "",
+          clipId: (selected && (selected.workspaceId || selected.id)) || "",
+          variant: selected && selected.renderedUrl ? "rendered" : "raw",
+        });
+      }));
+    }
   }
 
   async function hydrate() {
@@ -1180,7 +1341,8 @@
       btn.textContent = "Post & Schedule";
       btn.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); setOpsView("post"); });
       const chatBtn = document.getElementById(HEADER_CHAT);
-      if (topRight) topRight.insertBefore(btn, chatBtn ? chatBtn.nextSibling : topRight.firstChild);
+      const postBefore = chatBtn && chatBtn.parentElement === topRight ? chatBtn.nextSibling : (topRight && topRight.firstChild);
+      if (topRight) topRight.insertBefore(btn, postBefore || null);
       else topbar.appendChild(btn);
     }
     if (!document.getElementById(HEADER_SOCIALS)) {
@@ -1191,7 +1353,8 @@
       socialsBtn.textContent = "Socials & Bots";
       socialsBtn.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); setOpsView("socials"); });
       const postBtn = document.getElementById(HEADER_POST);
-      if (topRight) topRight.insertBefore(socialsBtn, postBtn ? postBtn.nextSibling : topRight.firstChild);
+      const socialsBefore = postBtn && postBtn.parentElement === topRight ? postBtn.nextSibling : (topRight && topRight.firstChild);
+      if (topRight) topRight.insertBefore(socialsBtn, socialsBefore || null);
       else topbar.appendChild(socialsBtn);
     }
   }
@@ -2711,6 +2874,7 @@
       injectNav();
       injectHeaderPost();
       injectPostThisVideo();
+      injectWatchButtons();
       filterBotSection();
       tidyStudioChrome();
       bindIngestDropzone();
@@ -2738,6 +2902,7 @@
 
   function boot() {
     installMarketingBotFetchFilter();
+    bindStudioWatchClicks();
     document.addEventListener("click", onDocClick, true);
     const preventFileNav = (ev) => {
       if (!document.querySelector(".studio") && state.view !== "chat") return;
@@ -2822,6 +2987,7 @@
         tick();
         const panel = document.getElementById("studio-ops-panel");
         if (!panel || !state.view || socialsEditorBusy()) return;
+        if (state.phonePreview) return;
         if (state.view === "chat" && panel.contains(document.activeElement)) return;
         backgroundRenderPanel();
       });
