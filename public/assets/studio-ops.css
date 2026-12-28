@@ -66,7 +66,11 @@ body.studio-ops-phone-open{overflow:hidden}
 .studio-ops-phone-close{position:absolute;top:-8px;right:-8px;width:36px;height:36px;border:1px solid rgba(255,255,255,.16);border-radius:999px;background:#06242e;color:#fff;font-size:22px;line-height:1}
 .studio-ops-phone-frame{aspect-ratio:9/16;height:min(82vh,760px);width:auto;max-width:min(92vw,428px);padding:10px;border:2px solid rgba(255,255,255,.16);border-radius:36px;background:#02080c;box-shadow:0 24px 80px rgba(0,0,0,.45),0 0 0 8px #07161c}
 .studio-ops-phone-media{display:block;width:100%;height:100%;object-fit:contain;border-radius:26px;background:#000}
+.studio-ops-phone-status{display:grid;place-items:center;gap:10px;width:100%;height:100%;padding:18px;border-radius:26px;background:#000;color:#d7efe9;text-align:center;font-size:13px;line-height:1.4}
+.studio-ops-phone-status.is-error{color:var(--gold)}
 .studio-ops-phone-actions{display:flex;gap:8px}
+.studio-ops-watch-this{position:relative;z-index:2;display:inline-flex;margin-top:4px}
+.library-card .studio-ops-watch-this,.cut-card .studio-ops-watch-this,.clip-row .studio-ops-watch-this{align-self:flex-start}
 .studio-ops-post-view{display:grid;gap:22px;max-width:720px}
 .studio-ops-account-grid,.studio-ops-platform-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 .studio-ops-account-card,.studio-ops-platform-box,.studio-ops-video-pick{display:grid;gap:6px;justify-items:start;text-align:left;border:1px solid var(--line);background:#061c2280;border-radius:18px;padding:14px 16px;color:var(--text);min-height:64px}
