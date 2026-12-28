@@ -122,7 +122,7 @@ function makeHarness() {
         async run(_model, input) {
           const user = String((input?.messages || []).map((msg) => msg.content).join("\n") || "");
           if (/Intent: edit/.test(user)) {
-            return { response: "On it. The 11 marketing bots are working on that now." };
+            return { response: "Cutting the pause at 0:04 now. I'll drop the new cut here when it's ready." };
           }
           return { response: "Hey Joe. What do you want to pull up or work on?" };
         },
@@ -169,6 +169,8 @@ describe("studio chat intent", () => {
     assert.equal(classifyStudioChatIntent("What's the caption on the midget video?"), "lookup");
     assert.equal(classifyStudioChatIntent("Cut the pause at 0:04"), "edit");
     assert.equal(classifyStudioChatIntent("Make the hook punchier"), "edit");
+    assert.equal(classifyStudioChatIntent("Change the caption to Shop floor walkthrough"), "tweak");
+    assert.equal(classifyStudioChatIntent("Give me a caption idea"), "chat");
     assert.equal(classifyStudioChatIntent("Uploaded raw video: shop.mp4", { rawUpload: true }), "edit");
   });
 
@@ -234,7 +236,8 @@ describe("writeStudioEdit fast path", () => {
     assert.equal(payload.initialAckPosted, true);
     assert.equal(payload.dispatchedAsync, true);
     assert.equal(payload.awaitingReply, false);
-    assert.match(payload.reply.message, /11 marketing bots|On it|working/i);
+    assert.match(payload.reply.message, /pause at 0:04|Cutting/i);
+    assert.doesNotMatch(payload.reply.message, /11 marketing bots are working on that now/i);
     assert.equal(harness.webhookCalls.length, 0, "webhook must not block the POST response");
     assert.ok(latencyMs < 2000, `edit ack latency ${latencyMs}ms`);
     await Promise.all(harness.waitUntilJobs);
