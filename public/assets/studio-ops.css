@@ -59,6 +59,7 @@
 .studio-ops-video-hit{display:block;position:relative;padding:0;border:0;background:transparent;cursor:pointer;width:min(240px,100%)}
 .studio-ops-video-media{display:block;width:min(240px,100%);max-width:100%;min-height:180px;max-height:280px;height:auto;aspect-ratio:9/16;object-fit:contain;border-radius:18px;background:#02080c;pointer-events:none}
 .studio-ops-video-play{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:52px;height:52px;border-radius:50%;display:grid;place-items:center;background:rgba(2,8,12,.72);border:1px solid rgba(94,234,212,.55);color:#fff;font-size:18px;pointer-events:none;box-shadow:0 8px 24px rgba(0,0,0,.35)}
+.studio-ops-video-card.is-image .studio-ops-video-media{object-fit:cover;background:#04141a}
 .studio-ops-video-caption{margin:0;font-size:12px;line-height:1.4;color:var(--muted)}
 .studio-ops-video-actions{display:flex;flex-wrap:wrap;gap:6px}
 .studio-ops-video-bubble{max-width:min(320px,100%);background:transparent;border:0;padding:0}
