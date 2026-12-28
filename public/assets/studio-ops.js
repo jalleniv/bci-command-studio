@@ -988,6 +988,7 @@
       (msg && msg.role) || "",
       (msg && msg.message) || "",
       (msg && msg.videoClipId) || "",
+      (msg && msg.mime) || "",
       stableMediaKey(msg && (msg.videoUrl || msg.editedUrl) || ""),
       (msg && msg.caption) || "",
       (msg && msg.createdAt) || "",
@@ -1001,6 +1002,27 @@
   function chatRenderLocked() {
     return Boolean(state.phonePreview);
   }
+  function mimeFromMediaUrl(url) {
+    const value = String(url || "").toLowerCase();
+    if (/\.(jpe?g)(\?|#|$)/.test(value)) return "image/jpeg";
+    if (/\.png(\?|#|$)/.test(value)) return "image/png";
+    if (/\.webp(\?|#|$)/.test(value)) return "image/webp";
+    if (/\.gif(\?|#|$)/.test(value)) return "image/gif";
+    if (/\.(mp4|m4v)(\?|#|$)/.test(value)) return "video/mp4";
+    if (/\.webm(\?|#|$)/.test(value)) return "video/webm";
+    if (/\.mov(\?|#|$)/.test(value)) return "video/quicktime";
+    return "";
+  }
+  function mediaExt(mime, fallback) {
+    const type = String(mime || "");
+    if (type === "image/png") return "png";
+    if (type === "image/webp") return "webp";
+    if (type === "image/gif") return "gif";
+    if (type.startsWith("image/")) return "jpg";
+    if (type === "video/webm") return "webm";
+    if (type === "video/quicktime") return "mov";
+    return fallback || "mp4";
+  }
   function messageVideo(msg) {
     if (!msg) return null;
     const clip = clipByAnyId(msg.videoClipId || "");
@@ -1008,32 +1030,34 @@
     const stored = playableMediaUrl(msg.videoUrl || msg.editedUrl || "");
     const url = live || stored;
     if (!url) return null;
+    const mime = (clip && clip.mime) || msg.mime || mimeFromMediaUrl(url) || mimeFromMediaUrl(clip && clip.filename) || "";
     return {
       url,
       downloadUrl: playableMediaUrl(downloadUrlForClip(clip, url)) || url,
       caption: msg.caption || "",
-      title: (clip && clip.title) || msg.clipTitle || "Video",
-      mime: (clip && clip.mime) || "",
+      title: (clip && clip.title) || msg.clipTitle || (String(mime).startsWith("image/") ? "Photo" : "Video"),
+      mime,
       clipId: (clip && (clip.workspaceId || clip.id)) || msg.videoClipId || "",
     };
   }
   function videoCardHtml(video, opts) {
     if (!video || !video.url) return "";
     const compact = opts && opts.compact;
-    const mime = String(video.mime || "");
+    const mime = String(video.mime || mimeFromMediaUrl(video.url) || "");
     const isImage = mime.startsWith("image/");
     const media = isImage
-      ? `<img class="studio-ops-video-media" src="${escapeAttr(video.url)}" alt="${escapeAttr(video.title || "Video")}">`
+      ? `<img class="studio-ops-video-media" src="${escapeAttr(video.url)}" alt="${escapeAttr(video.title || "Photo")}">`
       : `<video class="studio-ops-video-media" src="${escapeAttr(video.url)}" playsinline muted preload="auto" controlslist="nofullscreen"></video>`;
-    return `<div class="studio-ops-video-card${compact ? " is-compact" : ""}" data-phone-preview="${escapeAttr(video.url)}" data-phone-download="${escapeAttr(video.downloadUrl || video.url)}" data-phone-title="${escapeAttr(video.title || "Video")}" data-phone-mime="${escapeAttr(mime)}" data-phone-clip="${escapeAttr(video.clipId || "")}">
-      <div class="studio-ops-video-hit" data-phone-open role="button" tabindex="0" aria-label="Watch video">
+    const downloadName = (video.title || (isImage ? "photo" : "video")) + "." + mediaExt(mime, isImage ? "jpg" : "mp4");
+    return `<div class="studio-ops-video-card${compact ? " is-compact" : ""}${isImage ? " is-image" : ""}" data-phone-preview="${escapeAttr(video.url)}" data-phone-download="${escapeAttr(video.downloadUrl || video.url)}" data-phone-title="${escapeAttr(video.title || (isImage ? "Photo" : "Video"))}" data-phone-mime="${escapeAttr(mime)}" data-phone-clip="${escapeAttr(video.clipId || "")}">
+      <div class="studio-ops-video-hit" data-phone-open role="button" tabindex="0" aria-label="${isImage ? "Open photo" : "Watch video"}">
         ${media}
-        <span class="studio-ops-video-play" aria-hidden="true">▶</span>
+        ${isImage ? "" : `<span class="studio-ops-video-play" aria-hidden="true">▶</span>`}
       </div>
       ${video.caption ? `<p class="studio-ops-video-caption">${escapeHtml(video.caption)}</p>` : ""}
       <div class="studio-ops-video-actions">
-        <button type="button" class="ghost studio-ops-watch" data-phone-open>Watch in Phone View</button>
-        <a class="ghost studio-ops-watch" href="${escapeAttr(video.downloadUrl || video.url)}" download="${escapeAttr((video.title || "video") + ".mp4")}">Download MP4</a>
+        <button type="button" class="ghost studio-ops-watch" data-phone-open>${isImage ? "Open preview" : "Watch in Phone View"}</button>
+        <a class="ghost studio-ops-watch" href="${escapeAttr(video.downloadUrl || video.url)}" download="${escapeAttr(downloadName)}">${isImage ? "Download" : "Download MP4"}</a>
       </div>
     </div>`;
   }
@@ -1050,7 +1074,7 @@
         : `<video class="studio-ops-phone-media" src="${escapeAttr(preview.url)}" controls playsinline preload="metadata" controlslist="nofullscreen"></video>`;
     }
     const download = preview.url
-      ? `<a class="ghost studio-ops-watch" href="${escapeAttr(preview.downloadUrl || preview.url)}" download="${escapeAttr((preview.title || "video") + ".mp4")}">Download MP4</a>`
+      ? `<a class="ghost studio-ops-watch" href="${escapeAttr(preview.downloadUrl || preview.url)}" download="${escapeAttr((preview.title || (isImage ? "photo" : "video")) + "." + mediaExt(preview.mime, isImage ? "jpg" : "mp4"))}">${isImage ? "Download" : "Download MP4"}</a>`
       : "";
     const clip = clipByAnyId(preview.clipId || "") || { id: preview.clipId, title: preview.title, caption: preview.caption };
     const captionEditor = preview.clipId

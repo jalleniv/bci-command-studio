@@ -120,7 +120,7 @@ function makeHarness() {
     env: {
       AI: {
         async run(_model, input) {
-          const user = String(input?.messages?.find((msg) => msg.role === "user")?.content || "");
+          const user = String((input?.messages || []).map((msg) => msg.content).join("\n") || "");
           if (/Intent: edit/.test(user)) {
             return { response: "On it. The 11 marketing bots are working on that now." };
           }
@@ -252,6 +252,7 @@ describe("writeStudioEdit fast path", () => {
       actor: { displayName: "Joe Allen IV" },
       message: "Hello",
       intent: "chat",
+      library: LIBRARY,
     }));
   });
 });
