@@ -806,7 +806,7 @@ async function loadWorkspace(token, actor) {
   }
   const signedMap = await signStorageUrls(token, toSign, 3600);
 
-  const enrichedClips = clips.map((c) => {
+  const enrichedClips = visibleLibraryClips(clips).map((c) => {
     const renderedUrl = c.render_path ? signedMap.get(c.render_path) || null : null;
     return {
       ...c,
@@ -921,6 +921,8 @@ function defaultStudioState() {
     posts: [],
     edits: {},
     visuals: {},
+    pendingDeletes: {},
+    archivedClipStatus: {},
     updatedAt: null,
     updatedBy: null,
   };
@@ -1262,6 +1264,8 @@ function mergeStudioState(raw) {
   base.posts = Array.isArray(raw.posts) ? raw.posts.slice(0, 200) : [];
   base.edits = raw.edits && typeof raw.edits === "object" && !Array.isArray(raw.edits) ? raw.edits : {};
   base.visuals = raw.visuals && typeof raw.visuals === "object" && !Array.isArray(raw.visuals) ? raw.visuals : {};
+  base.pendingDeletes = raw.pendingDeletes && typeof raw.pendingDeletes === "object" && !Array.isArray(raw.pendingDeletes) ? raw.pendingDeletes : {};
+  base.archivedClipStatus = raw.archivedClipStatus && typeof raw.archivedClipStatus === "object" && !Array.isArray(raw.archivedClipStatus) ? raw.archivedClipStatus : {};
   base.updatedAt = raw.updatedAt || null;
   base.updatedBy = raw.updatedBy || null;
   return base;
@@ -1279,7 +1283,7 @@ function studioStateFromJobPayload(payload) {
   }
   if (!data || typeof data !== "object") return null;
   if (data.studioState && typeof data.studioState === "object") data = data.studioState;
-  if (data.socials || data.posts || data.edits || data.visuals || data.updatedAt || data.groups) {
+  if (data.socials || data.posts || data.edits || data.visuals || data.pendingDeletes || data.archivedClipStatus || data.updatedAt || data.groups) {
     return mergeStudioState(data);
   }
   return null;
@@ -1528,11 +1532,12 @@ function mimeFromUpload(mime, filename) {
 
 const STUDIO_CHAT_MODELS = [
   "@cf/zai-org/glm-4.7-flash",
-  "@cf/google/gemma-4-26b-a4b-it",
   "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+  "@cf/google/gemma-4-26b-a4b-it",
 ];
 const STUDIO_VISION_MODEL = "@cf/meta/llama-3.2-11b-vision-instruct";
-const STUDIO_CHAT_AI_TIMEOUT_MS = 4500;
+const STUDIO_CHAT_AI_TIMEOUT_MS = 9000;
+const STUDIO_CHAT_AI_PER_MODEL_MS = 4000;
 const STUDIO_VISION_TIMEOUT_MS = 1800;
 const LOOKUP_CHAT_RE = /\b(pull up|show me|show|find|open|play|bring up|look up|where(?:'s| is)|load|get me|pull)\b/i;
 const LIST_LIBRARY_RE = /\b(what(?:'s| is) (?:in )?(?:the )?(?:library|finished(?: library)?)|list (?:the )?(?:clips|videos|photos)|what (?:videos|photos|clips)|finished library|show me what(?:'s| is) in (?:the )?library)\b/i;
@@ -1543,7 +1548,10 @@ const HEAVY_EDIT_RE = /\b(edit|re-?edit|cut|trim|crop|re-?cut|render|re-?render|
 const GREETING_RE = /^(hi|hey|hello|yo|sup|good (?:morning|afternoon|evening)|thanks|thank you|thx)[\s!.?]*$/i;
 const MEDIA_TALK_RE = /\b(video|clip|reel|library|footage|caption|photo|photos|image|images|picture|pic|still|media)\b/i;
 const LOOKUP_FOLLOW_UP_RE = /^(pull it up|bring it up|show it|open it|play it|load it|that one|this one|the first one|the second one|the last one|the photo one|the video one|the latest one|the newest one|yes|yeah|yep|do it|go ahead)[\s!.?]*$/i;
-const CANNED_STUDIO_MENU_RE = /ask me to pull up a finished clip|tell me the title and i(?:'|’)ll pull it up|couldn(?:'|’)t find that clip in finished library|11 marketing bots are working on that now|i can pull up .+, or start an edit|drop a photo or raw video here, or tell me what you want changed|or we can start a new edit/i;
+const CANNED_STUDIO_MENU_RE = /ask me to pull up a finished clip|tell me the title and i(?:'|’)ll pull it up|couldn(?:'|’)t find that clip in finished library|11 marketing bots are working on that now|i can pull up .+, or start an edit|drop a photo or raw video here, or tell me what you want changed|or we can start a new edit|i got\s+"[^"]+"|want me to pull a clip, change a caption, or start an edit/i;
+const QUALITY_SCORE_RE = /(?:^|[^\d.])\d{1,2}(?:\.\d+)?\s*\/\s*10\b/;
+const DELETE_CONFIRM_RE = /^(yes|yeah|yep|confirm|do it|go ahead)[\s!.?]*$/i;
+const DELETE_CANCEL_RE = /^(no|nope|cancel|stop|never ?mind)[\s!.?]*$/i;
 const FOUNDER_PROFILES = [
   {
     id: "joe",
@@ -1669,12 +1677,88 @@ function isMetadataTweakRequest(message) {
   return Boolean(parseMetadataTweak(message)?.value);
 }
 
+function normalizeStudioChatTypos(message) {
+  return String(message || "")
+    .replace(/\bdealte\b/gi, "delete")
+    .replace(/\bdelet\b/gi, "delete")
+    .replace(/\bdont\b/gi, "don't")
+    .replace(/\bdoesnt\b/gi, "doesn't")
+    .replace(/\bpull of of\b/gi, "pull up")
+    .replace(/\bpull of\b/gi, "pull up");
+}
+
+function clipQualityText(clip) {
+  return [clip?.title, clip?.caption, clip?.notes, clip?.auto_sorted_reason, clip?.autoSortedReason]
+    .filter(Boolean)
+    .join(" ");
+}
+
+function clipHasQualityScore(clip) {
+  return QUALITY_SCORE_RE.test(clipQualityText(clip));
+}
+
+function isArchivedClip(clip) {
+  return String(clip?.status || "").trim().toLowerCase() === "archived" || Boolean(clip?.deleted_at);
+}
+
+function visibleLibraryClips(clips) {
+  return (Array.isArray(clips) ? clips : []).filter((clip) => clip && clip.id && !isArchivedClip(clip));
+}
+
+function scoreFilterFromMessage(message) {
+  const text = normalizeStudioChatTypos(message).toLowerCase();
+  if (!/\bscore\b/.test(text) && !/\bunscored\b/.test(text) && !/\/\s*10\b/.test(text)) return "";
+  if (/\bunscored\b/.test(text)) return "unscored";
+  if (/\b(don't|doesn't|do not|does not|without|missing|lack|no)\b/.test(text) && /\bscores?\b/.test(text)) return "unscored";
+  if (/\b(with|have|has|scored)\b/.test(text) && /\bscores?\b/.test(text)) return "scored";
+  return "";
+}
+
+function clipsMatchingScoreFilter(library, filter) {
+  const list = visibleLibraryClips(library).filter((clip) => clip.id !== GENERAL_EDIT_CLIP_ID);
+  if (filter === "unscored") return list.filter((clip) => !clipHasQualityScore(clip));
+  if (filter === "scored") return list.filter((clip) => clipHasQualityScore(clip));
+  return [];
+}
+
+function isStudioDeleteRequest(message) {
+  const text = normalizeStudioChatTypos(message);
+  if (!text) return false;
+  if (HEAVY_EDIT_RE.test(text) && !/\b(delete|trash|archive|get rid of)\b/i.test(text)) return false;
+  if (!/\b(delete|trash|archive|get rid of|remove)\b/i.test(text)) return false;
+  return MEDIA_TALK_RE.test(text)
+    || Boolean(scoreFilterFromMessage(text))
+    || /\b(all|ones|those|them|this|that|it)\b/i.test(text);
+}
+
+function isStudioScoreLookup(message) {
+  const text = normalizeStudioChatTypos(message);
+  if (!scoreFilterFromMessage(text) || isStudioDeleteRequest(text)) return false;
+  return LOOKUP_CHAT_RE.test(text)
+    || /\b(ones|those|them|clips?|videos?|footage|library|show|list|which)\b/i.test(text);
+}
+
+function isDeleteConfirm(message) {
+  return DELETE_CONFIRM_RE.test(String(message || "").trim());
+}
+
+function isDeleteCancel(message) {
+  return DELETE_CANCEL_RE.test(String(message || "").trim());
+}
+
+function lastPendingDelete(thread) {
+  const last = [...(Array.isArray(thread) ? thread : [])].reverse().find((msg) => msg && msg.role === "bot" && msg.pendingDelete);
+  return last?.pendingDelete || null;
+}
+
 function classifyStudioChatIntent(message, extra = {}) {
-  const text = String(message || "").trim();
+  const text = normalizeStudioChatTypos(String(message || "").trim());
   if (isRawVideoUpload(text, extra)) return "edit";
   if (CAPTION_LOOKUP_RE.test(text) || LIST_LIBRARY_RE.test(text)) return "lookup";
   if (COPY_IDEA_RE.test(text)) return "chat";
   if (isMetadataTweakRequest(text)) return "tweak";
+  if (isStudioDeleteRequest(text)) return "delete";
+  if (isStudioScoreLookup(text)) return "lookup";
   if (!HEAVY_EDIT_RE.test(text) && isLookupFollowUp(text)) return "lookup";
   const clipTalk = MEDIA_TALK_RE.test(text);
   const strongLookup = /\b(pull up|bring up|play|find|open|load)\b/i.test(text);
@@ -1819,7 +1903,7 @@ function scoreLibraryClip(clip, query, message, hint = {}) {
 }
 
 function resolveLibraryLookup(message, clips, hint = {}) {
-  const list = Array.isArray(clips) ? clips.filter((clip) => clip && clip.id && clip.id !== GENERAL_EDIT_CLIP_ID) : [];
+  const list = visibleLibraryClips(clips).filter((clip) => clip.id !== GENERAL_EDIT_CLIP_ID);
   const lookupText = lookupMessageWithThread(message, hint.thread);
   if (LIST_LIBRARY_RE.test(String(message || "")) && !requestedMediaType(message) && !/\b(pull up|find|open)\b.+\b(photo|video|clip|image)\b/i.test(String(message || ""))) {
     return { match: null, alternatives: list.slice(0, 8), reason: "list", lookupText };
@@ -2030,12 +2114,36 @@ async function applyClipMetadataTweak(token, actor, clip, tweak) {
   }
 }
 
-function fallbackStudioChatReply({ actor, message, intent, attached, library, videoWork, alternatives, clipTitle, tweak, tweakClip, tweakApplied }) {
+function scoreFilterLabel(filter) {
+  return filter === "scored" ? "have a score out of 10" : "don't have a score out of 10";
+}
+
+function listClipTitles(clips) {
+  return (Array.isArray(clips) ? clips : []).map((clip) => String(clip?.title || "").trim()).filter(Boolean);
+}
+
+function fallbackStudioChatReply({ actor, message, intent, attached, library, videoWork, alternatives, clipTitle, tweak, tweakClip, tweakApplied, matchedClips }) {
   const name = firstNameFromActor(actor);
-  const titles = libraryTitles(library);
+  const visible = visibleLibraryClips(library);
+  const titles = libraryTitles(visible);
   const libraryLine = titles.length ? ` Right now I can pull up ${titles.join(", ")}.` : " The library is empty right now.";
   const snippet = messageSnippet(message);
   const targetTitle = tweakClip?.title || attached?.title || clipTitle || "";
+  const scoreFilter = scoreFilterFromMessage(message);
+  const scoreMatches = Array.isArray(matchedClips) && matchedClips.length
+    ? matchedClips
+    : (scoreFilter ? clipsMatchingScoreFilter(visible, scoreFilter) : []);
+  if (intent === "delete" || isStudioDeleteRequest(message)) {
+    const targets = scoreMatches.length ? scoreMatches : (attached ? [attached] : []);
+    const targetTitles = listClipTitles(targets);
+    if (!targetTitles.length) return `${name}, I couldn't find footage that matches that delete request.`;
+    return `I'll archive ${targetTitles.join(", ")}. Reply yes or confirm and I'll remove them from the library.`;
+  }
+  if (scoreFilter) {
+    const matchTitles = listClipTitles(scoreMatches);
+    if (!matchTitles.length) return `I don't see any clips that ${scoreFilterLabel(scoreFilter)}.`;
+    return `These clips ${scoreFilterLabel(scoreFilter)}: ${matchTitles.join(", ")}.`;
+  }
   if (intent === "tweak") {
     if (tweakApplied && tweak?.field && targetTitle) {
       if (tweak.field === "caption") return `Updated the caption on ${targetTitle} to "${tweak.value}".`;
@@ -2044,10 +2152,10 @@ function fallbackStudioChatReply({ actor, message, intent, attached, library, vi
     }
     if (!tweakClip) {
       return titles.length
-        ? `Which clip should I update for "${snippet}"? I can change ${titles.join(", ")}.`
-        : `I need a clip open before I can change "${snippet}".`;
+        ? `Which clip should I update? I can change ${titles.join(", ")}.`
+        : `I need a clip open before I can save that change.`;
     }
-    return `I couldn't save "${snippet}" on ${targetTitle || "that clip"} just now. Try it again.`;
+    return `I couldn't save that change on ${targetTitle || "that clip"} just now. Try it again.`;
   }
   if (intent === "lookup" || isLookupFollowUp(message) || (MEDIA_TALK_RE.test(String(message || "")) && intent !== "chat" && intent !== "edit")) {
     if (LIST_LIBRARY_RE.test(String(message || "")) && !attached) {
@@ -2062,26 +2170,26 @@ function fallbackStudioChatReply({ actor, message, intent, attached, library, vi
       return `Here's ${attached.title}.`;
     }
     if (!titles.length) return `I don't see that file yet, ${name}. Drop a photo or video in Video Edit Chat and I'll pull it up.`;
-    return `I couldn't match "${snippet}" exactly.${libraryLine} Tell me which title to open.`;
+    return `I couldn't match that clip exactly.${libraryLine} Tell me which title to open.`;
   }
   if (videoWork || intent === "edit") {
     const clip = targetTitle && targetTitle !== GENERAL_EDIT_CLIP_TITLE ? targetTitle : "this clip";
     if (/\b(cut|trim|pause|stumble|shorter|shorten)\b/i.test(String(message || ""))) {
-      return `Cutting "${snippet}" on ${clip} now. I'll drop the new cut here when it's ready.`;
+      return `Cutting ${snippet} on ${clip} now. I'll drop the new cut here when it's ready.`;
     }
     if (/\b(zoom|crop)\b/i.test(String(message || ""))) {
-      return `Zooming ${clip} for "${snippet}". I'll send the new cut when it's ready.`;
+      return `Zooming ${clip} now. I'll send the new cut when it's ready.`;
     }
     if (/\b(audio|louder|quieter|volume)\b/i.test(String(message || ""))) {
-      return `Fixing the audio on ${clip} for "${snippet}". I'll drop it here when it's ready.`;
+      return `Fixing the audio on ${clip} now. I'll drop it here when it's ready.`;
     }
     if (/\b(caption|burn|subtitle|re-?caption)\b/i.test(String(message || ""))) {
       return `Burning the new caption into ${clip} now. I'll drop the cut here when it's ready.`;
     }
     if (/\b(upload|raw|dropbox)\b/i.test(String(message || ""))) {
-      return `Got the raw footage for "${snippet}". I'm starting the edit on ${clip} now.`;
+      return `Got the raw footage. I'm starting the edit on ${clip} now.`;
     }
-    return `Working on "${snippet}" for ${clip} now. I'll drop the finished cut here when it's ready.`;
+    return `Working on ${clip} now. I'll drop the finished cut here when it's ready.`;
   }
   if (GREETING_RE.test(String(message || "").trim())) {
     const greetings = [
@@ -2093,12 +2201,21 @@ function fallbackStudioChatReply({ actor, message, intent, attached, library, vi
   }
   if (COPY_IDEA_RE.test(String(message || ""))) {
     const clip = targetTitle && targetTitle !== GENERAL_EDIT_CLIP_TITLE ? ` for ${targetTitle}` : "";
-    return `${name}, for "${snippet}"${clip} I'd keep it short, specific, and in your voice. Want a tighter caption or a punchier hook?`;
+    const idea = /\bhook\b/i.test(String(message || "")) ? "hook idea" : (/\bcaption\b/i.test(String(message || "")) ? "caption idea" : "copy idea");
+    return `${name}, for a ${idea}${clip} I'd keep it short, specific, and in your voice. Want a tighter caption or a punchier hook?`;
+  }
+  const clipRef = String(message || "").match(/\bclip\s*\d+\b/i);
+  if (clipRef) {
+    return `${name}, I can pull up ${clipRef[0]} if you want a take on the cut.`;
   }
   if (/\?$/.test(String(message || "").trim()) || /^(what|why|how|who|when|where|can|could|should|do|did|is|are)\b/i.test(String(message || "").trim())) {
-    return `${name}, on "${snippet}" — tell me if you want a clip pulled up, a caption tweak, or an edit and I'll handle it.`;
+    return titles.length
+      ? `${name}, I can pull up ${titles.join(", ")} or make a caption change if you name the clip.`
+      : `${name}, name the clip and I'll pull it up.`;
   }
-  return `${name}, I got "${snippet}". Want me to pull a clip, change a caption, or start an edit?`;
+  return titles.length
+    ? `${name}, I can pull up ${titles.join(", ")}.`
+    : `${name}, drop a photo or video here and I'll take it from there.`;
 }
 
 function extractAiText(result) {
@@ -2135,6 +2252,7 @@ async function runStudioChatModel(env, messages) {
   for (const model of STUDIO_CHAT_MODELS) {
     const remaining = deadline - Date.now();
     if (remaining < 200) break;
+    const budget = Math.min(STUDIO_CHAT_AI_PER_MODEL_MS, remaining);
     try {
       const result = await Promise.race([
         env.AI.run(model, {
@@ -2143,13 +2261,13 @@ async function runStudioChatModel(env, messages) {
           temperature: 0.55,
         }),
         new Promise((_, reject) => {
-          setTimeout(() => reject(new Error("ai-timeout")), remaining);
+          setTimeout(() => reject(new Error("ai-timeout")), budget);
         }),
       ]);
       const text = sanitizeStudioChatReply(extractAiText(result));
       if (text) return text;
-    } catch (err) {
-      if (String(err?.message || err).includes("ai-timeout")) break;
+    } catch {
+      // Try the next model with whatever budget remains.
     }
   }
   return "";
@@ -2202,6 +2320,9 @@ function ensureHelpfulStudioReply(text, { actor, intent, attached, library, alte
       actor, message, intent, attached, library, videoWork, alternatives, clipTitle, tweak, tweakClip, tweakApplied,
     }));
   }
+  if (prior && reply === prior) {
+    reply = sanitizeStudioChatReply(`${reply} Tell me the clip title if you want me to open one.`);
+  }
   if (attached?.title && intent === "lookup" && !reply.toLowerCase().includes(String(attached.title).toLowerCase())) {
     reply = sanitizeStudioChatReply(`Here's ${attached.title}. ${reply}`);
   }
@@ -2228,14 +2349,14 @@ async function composeStudioChatReply({ env, actor, message, intent, thread, lib
 async function loadChatLibrary(token) {
   try {
     const rows = await sbRest(token, "/command_clips?select=*&order=created_at.desc");
-    return Array.isArray(rows) ? rows : [];
+    return visibleLibraryClips(Array.isArray(rows) ? rows : []);
   } catch {
     try {
       const rows = await sbRest(
         token,
-        "/command_clips?select=id,title,filename,caption,folder,status,mime,storage_path,render_path,auto_sorted_reason,notes,duration_sec,created_at,created_by,thumb_path&order=created_at.desc",
+        "/command_clips?select=id,title,filename,caption,folder,status,mime,storage_path,render_path,auto_sorted_reason,duration_sec,created_at,created_by,thumb_path&order=created_at.desc",
       );
-      return Array.isArray(rows) ? rows : [];
+      return visibleLibraryClips(Array.isArray(rows) ? rows : []);
     } catch {
       return [];
     }
@@ -2256,7 +2377,7 @@ function mergeLibraryVisuals(library, visuals) {
 }
 
 function libraryFromStudioState(state, library) {
-  const list = Array.isArray(library) ? library.slice() : [];
+  const list = visibleLibraryClips(library);
   const seen = new Set(list.map((clip) => String(clip?.id || "")));
   const edits = state?.edits && typeof state.edits === "object" ? state.edits : {};
   for (const thread of Object.values(edits)) {
@@ -2373,6 +2494,78 @@ async function tagLibraryVisuals(env, token, library, visuals, { limit = 4 } = {
   return { visuals: next, library: mergeLibraryVisuals(library, next), changed };
 }
 
+async function signChatClips(token, clips) {
+  const signed = [];
+  for (const clip of Array.isArray(clips) ? clips : []) {
+    const row = await signChatClip(token, clip);
+    if (row) signed.push(row);
+  }
+  return signed;
+}
+
+function resolveDeleteTargets(message, library, hint = {}) {
+  const visible = visibleLibraryClips(library).filter((clip) => clip.id !== GENERAL_EDIT_CLIP_ID);
+  const filter = scoreFilterFromMessage(message);
+  if (filter) return clipsMatchingScoreFilter(visible, filter);
+  if (/\b(all|every)\b/i.test(normalizeStudioChatTypos(message)) && MEDIA_TALK_RE.test(normalizeStudioChatTypos(message))) {
+    return visible;
+  }
+  const matched = matchLibraryClip(message, visible, hint);
+  if (matched) return [matched];
+  const lastId = String(hint.lastClipId || hint.clipId || "").trim();
+  if (lastId && lastId !== GENERAL_EDIT_CLIP_ID) {
+    const last = visible.find((clip) => String(clip.id) === lastId);
+    if (last) return [last];
+  }
+  return [];
+}
+
+async function setClipArchived(token, actor, clip, archived, state) {
+  if (!clip?.id) return { ok: false, clip, error: "missing-clip" };
+  const now = new Date().toISOString();
+  const previous = String(state?.archivedClipStatus?.[clip.id] || clip.status || "raw");
+  const nextStatus = archived
+    ? "archived"
+    : (previous && previous !== "archived" ? previous : (clip.render_path ? "finished" : "raw"));
+  try {
+    await sbRest(token, `/command_clips?id=eq.${encodeURIComponent(clip.id)}`, {
+      method: "PATCH",
+      body: { status: nextStatus, updated_by: actor?.actor || "studio", updated_at: now },
+    });
+    if (state && typeof state === "object") {
+      state.archivedClipStatus = { ...(state.archivedClipStatus || {}) };
+      if (archived) state.archivedClipStatus[clip.id] = clip.status && clip.status !== "archived" ? clip.status : previous;
+      else delete state.archivedClipStatus[clip.id];
+    }
+    return { ok: true, clip: { ...clip, status: nextStatus, updated_at: now } };
+  } catch (err) {
+    return { ok: false, clip, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+function attachSignedClips(botMsg, signedClips) {
+  const list = Array.isArray(signedClips) ? signedClips.filter(Boolean) : [];
+  if (!list.length) return botMsg;
+  const first = list[0];
+  if (first.videoUrl) {
+    botMsg.videoUrl = first.videoUrl;
+    botMsg.editedUrl = first.videoUrl;
+  }
+  if (first.id) botMsg.videoClipId = first.id;
+  if (first.caption) botMsg.caption = first.caption;
+  if (first.mime) botMsg.mime = first.mime;
+  if (first.title) botMsg.clipTitle = first.title;
+  botMsg.clips = list.map((clip) => ({
+    id: clip.id,
+    title: clip.title,
+    caption: clip.caption || "",
+    mime: clip.mime || "",
+    videoUrl: clip.videoUrl || "",
+    mediaType: clip.mediaType || "",
+  }));
+  return botMsg;
+}
+
 async function signChatClip(token, clip) {
   if (!clip) return null;
   const path = clip.render_path || clip.storage_path || "";
@@ -2436,7 +2629,7 @@ async function writeStudioEdit(token, actor, request, env, ctx) {
     loadChatLibrary(token),
     listRecentBotJobs(token, 12).catch(() => []),
   ]);
-  let library = mergeLibraryVisuals(libraryFromStudioState(current, rawLibrary), current.visuals);
+  let library = visibleLibraryClips(mergeLibraryVisuals(libraryFromStudioState(current, rawLibrary), current.visuals));
   const libraryClip = normalized.general ? null : matchLibraryClipByRef(library, normalized.clipId, normalized.clipTitle);
   const clipId = libraryClip?.id || normalized.clipId;
   const clipTitle = libraryClip?.title || normalized.clipTitle;
@@ -2461,9 +2654,6 @@ async function writeStudioEdit(token, actor, request, env, ctx) {
   };
   thread.push(founderMsg);
 
-  const intent = classifyStudioChatIntent(message, { rawUpload, thread, clipId });
-  const videoWork = intent === "edit";
-  const assignedBots = parallelEditBots(videoWork ? "working" : "ready");
   const lookupHint = {
     clipId,
     clipTitle,
@@ -2474,40 +2664,113 @@ async function writeStudioEdit(token, actor, request, env, ctx) {
     visuals: current.visuals,
     lastClipId: lastAttachedClipId(thread),
   };
-  const lookup = intent === "lookup"
-    ? resolveLibraryLookup(message, library, lookupHint)
-    : { match: null, alternatives: [] };
-  const tweak = intent === "tweak" ? parseMetadataTweak(message) : null;
-  let tweakClip = intent === "tweak" ? resolveTweakClip(message, library, lookupHint) : null;
+  const pendingDelete = current.pendingDeletes?.[clipId] || lastPendingDelete(thread);
+  let intent = classifyStudioChatIntent(message, { rawUpload, thread, clipId });
+  let videoWork = intent === "edit";
+  let assignedBots = parallelEditBots(videoWork ? "working" : "ready");
+  let lookup = { match: null, alternatives: [] };
+  let tweak = null;
+  let tweakClip = null;
   let tweakApplied = false;
-  if (intent === "tweak" && tweak && tweakClip) {
-    const savedTweak = await applyClipMetadataTweak(token, actor, tweakClip, tweak);
-    tweakApplied = Boolean(savedTweak.ok);
-    if (savedTweak.clip) {
-      tweakClip = savedTweak.clip;
-      library = library.map((clip) => (clip.id === tweakClip.id ? { ...clip, ...tweakClip } : clip));
+  let attached = null;
+  let signedClips = [];
+  let replyText = "";
+  let pendingDeleteNext = pendingDelete || null;
+  const founderActor = Boolean(founderFromActor(actor) || FOUNDER_NAMES[String(actor?.email || "").toLowerCase()]);
+
+  if (pendingDelete && isDeleteConfirm(message) && founderActor) {
+    intent = "delete";
+    videoWork = false;
+    const targets = visibleLibraryClips(library).filter((clip) => (pendingDelete.ids || []).includes(clip.id));
+    const archived = [];
+    for (const clip of targets) {
+      const saved = await setClipArchived(token, actor, clip, true, current);
+      if (saved.ok) archived.push(saved.clip);
     }
+    library = library.filter((clip) => !archived.some((row) => row.id === clip.id));
+    pendingDeleteNext = null;
+    const titles = listClipTitles(archived);
+    replyText = titles.length
+      ? `Archived ${titles.join(", ")}. They're out of the library, and the files are still in storage.`
+      : "Those clips were already out of the library.";
+  } else if (pendingDelete && isDeleteCancel(message)) {
+    intent = "delete";
+    videoWork = false;
+    pendingDeleteNext = null;
+    replyText = "Okay, I left those clips in the library.";
+  } else if (intent === "delete" || isStudioDeleteRequest(message)) {
+    intent = "delete";
+    videoWork = false;
+    const targets = resolveDeleteTargets(message, library, lookupHint);
+    signedClips = await signChatClips(token, targets);
+    attached = signedClips[0] || null;
+    const titles = listClipTitles(targets);
+    if (!titles.length) {
+      pendingDeleteNext = null;
+      replyText = "I couldn't find footage that matches that delete request.";
+    } else {
+      pendingDeleteNext = {
+        ids: targets.map((clip) => clip.id),
+        titles,
+        requestedBy: actor.email || actor.actor,
+        createdAt: new Date().toISOString(),
+      };
+      replyText = `I'll archive ${titles.join(", ")}. Reply yes or confirm and I'll remove them from the library.`;
+    }
+  } else if (isStudioScoreLookup(message) || scoreFilterFromMessage(message)) {
+    intent = "lookup";
+    videoWork = false;
+    const filter = scoreFilterFromMessage(message);
+    const matches = clipsMatchingScoreFilter(library, filter);
+    lookup = { match: matches[0] || null, alternatives: matches.slice(1), reason: "score-filter" };
+    signedClips = await signChatClips(token, matches);
+    attached = signedClips[0] || null;
+    const titles = listClipTitles(matches);
+    replyText = titles.length
+      ? `These clips ${scoreFilterLabel(filter)}: ${titles.join(", ")}.`
+      : `I don't see any clips that ${scoreFilterLabel(filter)}.`;
+  } else {
+    lookup = intent === "lookup"
+      ? resolveLibraryLookup(message, library, lookupHint)
+      : { match: null, alternatives: [] };
+    tweak = intent === "tweak" ? parseMetadataTweak(message) : null;
+    tweakClip = intent === "tweak" ? resolveTweakClip(message, library, lookupHint) : null;
+    if (intent === "tweak" && tweak && tweakClip) {
+      const savedTweak = await applyClipMetadataTweak(token, actor, tweakClip, tweak);
+      tweakApplied = Boolean(savedTweak.ok);
+      if (savedTweak.clip) {
+        tweakClip = savedTweak.clip;
+        library = library.map((clip) => (clip.id === tweakClip.id ? { ...clip, ...tweakClip } : clip));
+      }
+    }
+    const matched = lookup.match || (intent === "tweak" ? tweakClip : null);
+    attached = matched ? await signChatClip(token, matched) : null;
+    if (attached) signedClips = [attached];
+    replyText = await composeStudioChatReply({
+      env,
+      actor,
+      message,
+      intent,
+      thread,
+      library,
+      socials: current.socials,
+      clipTitle: tweakClip?.title || clipTitle,
+      attached,
+      videoWork,
+      alternatives: lookup.alternatives,
+      visuals: current.visuals,
+      jobs: recentJobs,
+      tweak,
+      tweakClip,
+      tweakApplied,
+    });
   }
-  const matched = lookup.match || (intent === "tweak" ? tweakClip : null);
-  const attached = matched ? await signChatClip(token, matched) : null;
-  const replyText = await composeStudioChatReply({
-    env,
-    actor,
-    message,
-    intent,
-    thread,
-    library,
-    socials: current.socials,
-    clipTitle: tweakClip?.title || clipTitle,
-    attached,
-    videoWork,
-    alternatives: lookup.alternatives,
-    visuals: current.visuals,
-    jobs: recentJobs,
-    tweak,
-    tweakClip,
-    tweakApplied,
-  });
+
+  if (pendingDeleteNext) current.pendingDeletes = { ...(current.pendingDeletes || {}), [clipId]: pendingDeleteNext };
+  else if (current.pendingDeletes?.[clipId]) {
+    current.pendingDeletes = { ...(current.pendingDeletes || {}) };
+    delete current.pendingDeletes[clipId];
+  }
 
   const botMsg = {
     id: `edit-bot-${Date.now()}-${randomHex(3)}`,
@@ -2527,13 +2790,8 @@ async function writeStudioEdit(token, actor, request, env, ctx) {
     botMsg.assignedBots = assignedBots;
     botMsg.parallelMode = PARALLEL_EDIT_MODE;
   }
-  if (attached?.videoUrl) {
-    botMsg.videoUrl = attached.videoUrl;
-    botMsg.editedUrl = attached.videoUrl;
-  }
-  if (attached?.id) botMsg.videoClipId = attached.id;
-  if (attached?.caption) botMsg.caption = attached.caption;
-  if (attached?.mime) botMsg.mime = attached.mime;
+  if (pendingDeleteNext) botMsg.pendingDelete = pendingDeleteNext;
+  attachSignedClips(botMsg, signedClips);
   thread.push(botMsg);
 
   current.edits[clipId] = thread.slice(-80);
@@ -3618,6 +3876,21 @@ export default {
         return json({ ...ws, uploadedClipId: clipId, botJob: job });
       }
 
+      if (method === "POST" && (path === "/api/clips/archive" || path === "/api/clips/unarchive")) {
+        const body = await request.json().catch(() => ({}));
+        const clipId = String(body.id || body.clipId || "").trim();
+        if (!clipId) return json({ error: "Missing clip id" }, 400);
+        const rows = await sbRest(token, `/command_clips?id=eq.${encodeURIComponent(clipId)}&limit=1`);
+        const clip = rows[0];
+        if (!clip) return json({ error: "Clip not found" }, 404);
+        const archived = path.endsWith("/unarchive") ? false : body.archived !== false && body.action !== "unarchive";
+        const current = await loadStudioState(token);
+        const savedClip = await setClipArchived(token, actor, clip, archived, current);
+        if (!savedClip.ok) return json({ error: savedClip.error || "Could not update clip" }, 500);
+        await saveStudioState(token, actor, current);
+        return json({ clip: savedClip.clip, archived, ...(await loadWorkspace(token, actor)) });
+      }
+
       // Clip actions: folder, cuts, render, finish
       if (method === "POST" && path === "/api/clips") {
         const body = await request.json().catch(() => ({}));
@@ -4298,6 +4571,8 @@ export default {
 
 export {
   classifyStudioChatIntent,
+  clipHasQualityScore,
+  scoreFilterFromMessage,
   parseMetadataTweak,
   isMetadataTweakRequest,
   matchLibraryClip,

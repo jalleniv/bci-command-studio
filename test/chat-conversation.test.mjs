@@ -42,6 +42,50 @@ const LIBRARY = [
   },
 ];
 
+const SCORE_LIBRARY = [
+  {
+    id: "clip-scored-82",
+    title: "Samuel — Own the Machine (v4 · 8.2/10)",
+    caption: "Trading hours for a paycheck.",
+    folder: "Deal Stories",
+    status: "finished",
+    mime: "video/mp4",
+    storage_path: "raw/clip-scored-82.mp4",
+    render_path: "renders/clip-scored-82.mp4",
+    created_by: "Joe Allen IV",
+    created_at: "2026-12-28T12:00:00.000Z",
+  },
+  {
+    id: "clip-unscored-path",
+    title: "Planned path to employee ownership",
+    caption: "We buy a company and build a planned path to employee ownership.",
+    folder: "Deal Stories",
+    status: "finished",
+    mime: "video/mp4",
+    storage_path: "raw/clip-unscored-path.mp4",
+    render_path: "renders/clip-unscored-path.mp4",
+    created_by: "Joe Allen IV",
+    created_at: "2026-12-27T12:00:00.000Z",
+  },
+  {
+    id: "clip-unscored-dog",
+    title: "Dog Laughing",
+    caption: "Your laughing-dog video is ready.",
+    folder: "Shop B-Roll",
+    status: "finished",
+    mime: "video/mp4",
+    storage_path: "raw/clip-unscored-dog.mp4",
+    render_path: "renders/clip-unscored-dog.mp4",
+    created_by: "Joe Allen IV",
+    created_at: "2026-12-26T12:00:00.000Z",
+  },
+];
+
+const JOE_DELETE_UNSCORED = "i want you to dealte all of the footage that doesn't have a score out of 10";
+const JOE_PULL_UNSCORED = "pull of of the ones that dont have a score";
+const ECHO_MENU = /I got\s+"[^"]+"\.\s*Want me to pull a clip, change a caption, or start an edit\?/i;
+const GENERIC_MENU = /Want me to pull a clip, change a caption, or start an edit\?/i;
+
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
@@ -55,7 +99,7 @@ function makeHarness(options = {}) {
   const jobWrites = [];
   const clipPatches = [];
   const aiCalls = [];
-  let clips = LIBRARY.map((clip) => ({ ...clip }));
+  let clips = (options.library || LIBRARY).map((clip) => ({ ...clip }));
   let studioState = {
     socials: { groups: {} },
     posts: [],
@@ -215,6 +259,9 @@ describe("conversational chat routing", () => {
     assert.equal(classifyStudioChatIntent("make that shorter"), "edit");
     assert.equal(classifyStudioChatIntent("cut the stumble at 0:08"), "edit");
     assert.equal(classifyStudioChatIntent("burn in the new caption"), "edit");
+    assert.equal(classifyStudioChatIntent(JOE_DELETE_UNSCORED), "delete");
+    assert.equal(classifyStudioChatIntent(JOE_PULL_UNSCORED), "lookup");
+    assert.equal(classifyStudioChatIntent("remove the stumble at 0:08"), "edit");
     assert.deepEqual(parseMetadataTweak("change the caption to After hours at the shop"), {
       field: "caption",
       value: "After hours at the shop",
@@ -335,5 +382,107 @@ describe("writeStudioEdit conversation", () => {
         library: LIBRARY,
       }),
     );
+  });
+});
+
+describe("score lookup and confirmed clip delete", () => {
+  let harness;
+
+  beforeEach(() => {
+    harness = makeHarness({ library: SCORE_LIBRARY });
+  });
+
+  afterEach(() => {
+    harness.restore();
+  });
+
+  it("asks to confirm deleting unscored footage and does not archive yet", async () => {
+    const { payload } = await postChat(harness, JOE_DELETE_UNSCORED, {
+      clipId: "general-new-video",
+      clipTitle: "General / New Video",
+    });
+    assert.equal(payload.intent, "delete");
+    assert.equal(payload.videoWork, false);
+    assert.match(payload.reply.message, /Planned path to employee ownership/);
+    assert.match(payload.reply.message, /Dog Laughing/);
+    assert.doesNotMatch(payload.reply.message, /Own the Machine/);
+    assert.match(payload.reply.message, /\b(yes|confirm)\b/i);
+    assert.equal(harness.getClip("clip-unscored-path").status, "finished");
+    assert.equal(harness.getClip("clip-unscored-dog").status, "finished");
+    assert.equal(harness.getClip("clip-scored-82").status, "finished");
+    assert.equal(harness.clipPatches.length, 0);
+    assert.equal(harness.jobWrites.length, 0);
+  });
+
+  it("archives exactly the pending unscored clips after a founder yes", async () => {
+    await postChat(harness, JOE_DELETE_UNSCORED, {
+      clipId: "general-new-video",
+      clipTitle: "General / New Video",
+    });
+    const { payload } = await postChat(harness, "yes", {
+      clipId: "general-new-video",
+      clipTitle: "General / New Video",
+    });
+    assert.match(payload.reply.message, /Planned path to employee ownership/);
+    assert.match(payload.reply.message, /Dog Laughing/);
+    assert.equal(harness.getClip("clip-unscored-path").status, "archived");
+    assert.equal(harness.getClip("clip-unscored-dog").status, "archived");
+    assert.equal(harness.getClip("clip-scored-82").status, "finished");
+    assert.equal(harness.clipPatches.length, 2);
+    assert.deepEqual(harness.clipPatches.map((row) => row.id).sort(), ["clip-unscored-dog", "clip-unscored-path"]);
+    for (const patch of harness.clipPatches) {
+      assert.equal(patch.body.status, "archived");
+    }
+  });
+
+  it("lists unscored clips for Joe's pull-up typo without deleting anything", async () => {
+    const { payload } = await postChat(harness, JOE_PULL_UNSCORED, {
+      clipId: "general-new-video",
+      clipTitle: "General / New Video",
+    });
+    assert.equal(payload.intent, "lookup");
+    assert.match(payload.reply.message, /Planned path to employee ownership/);
+    assert.match(payload.reply.message, /Dog Laughing/);
+    assert.doesNotMatch(payload.reply.message, /Own the Machine/);
+    const attachedIds = [
+      payload.reply.videoClipId,
+      ...((payload.reply.clips || []).map((clip) => clip.id)),
+    ].filter(Boolean);
+    assert.ok(attachedIds.includes("clip-unscored-path"));
+    assert.ok(attachedIds.includes("clip-unscored-dog"));
+    assert.equal(attachedIds.includes("clip-scored-82"), false);
+    assert.equal(harness.clipPatches.length, 0);
+    assert.equal(harness.getClip("clip-unscored-path").status, "finished");
+  });
+
+  it("never echoes the founder message or the canned menu when the LLM is unavailable", async () => {
+    harness.env = {};
+    const first = await postChat(harness, JOE_DELETE_UNSCORED, {
+      clipId: "general-new-video",
+      clipTitle: "General / New Video",
+    });
+    harness.restore();
+    harness = makeHarness({ library: SCORE_LIBRARY, ai: false });
+    const second = await postChat(harness, JOE_PULL_UNSCORED, {
+      clipId: "general-new-video",
+      clipTitle: "General / New Video",
+    });
+    for (const reply of [first.payload.reply.message, second.payload.reply.message]) {
+      assert.doesNotMatch(reply, ECHO_MENU);
+      assert.doesNotMatch(reply, GENERIC_MENU);
+      assert.equal(reply.includes(`"${JOE_DELETE_UNSCORED}"`), false);
+      assert.equal(reply.includes(`"${JOE_PULL_UNSCORED}"`), false);
+    }
+    assert.match(first.payload.reply.message, /Planned path to employee ownership/);
+    assert.match(second.payload.reply.message, /Dog Laughing/);
+    const fallback = fallbackStudioChatReply({
+      actor: { displayName: "Joe Allen IV" },
+      message: JOE_DELETE_UNSCORED,
+      intent: "delete",
+      library: SCORE_LIBRARY,
+    });
+    assert.doesNotMatch(fallback, ECHO_MENU);
+    assert.doesNotMatch(fallback, GENERIC_MENU);
+    assert.equal(fallback.includes(`"${JOE_DELETE_UNSCORED}"`), false);
   });
 });
