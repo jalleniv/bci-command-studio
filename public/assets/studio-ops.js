@@ -623,7 +623,7 @@
       body: JSON.stringify({ action: "caption", id, caption }),
     });
     if (Array.isArray(data.clips)) {
-      state.clips = data.clips.filter((clip) => clip && clip.title).map(mapWorkspaceClip);
+      state.clips = data.clips.filter((clip) => clip && clip.title && String(clip.status || "").toLowerCase() !== "archived").map(mapWorkspaceClip);
     }
     applyClipCaptionLocal(id, caption);
     delete state.clipCaptionDirty[id];
@@ -1176,6 +1176,7 @@
       (msg && msg.role) || "",
       (msg && msg.message) || "",
       (msg && msg.videoClipId) || "",
+      (msg && Array.isArray(msg.clips) ? msg.clips.map((clip) => clip && clip.id).join(",") : ""),
       (msg && msg.mime) || "",
       stableMediaKey(msg && (msg.videoUrl || msg.editedUrl) || ""),
       (msg && msg.caption) || "",
@@ -1212,21 +1213,34 @@
     return fallback || "mp4";
   }
   function messageVideo(msg) {
-    if (!msg) return null;
-    const clip = clipByAnyId(msg.videoClipId || "");
+    const videos = messageVideos(msg);
+    return videos[0] || null;
+  }
+  function clipCardFromMessage(msg, extra) {
+    const clipId = (extra && extra.id) || (msg && msg.videoClipId) || "";
+    const clip = clipByAnyId(clipId);
     const live = playableMediaUrl(videoUrlForClip(clip));
-    const stored = playableMediaUrl(msg.videoUrl || msg.editedUrl || "");
+    const stored = playableMediaUrl((extra && extra.videoUrl) || (msg && (msg.videoUrl || msg.editedUrl)) || "");
     const url = live || stored;
     if (!url) return null;
-    const mime = (clip && clip.mime) || msg.mime || mimeFromMediaUrl(url) || mimeFromMediaUrl(clip && clip.filename) || "";
+    const mime = (clip && clip.mime) || (extra && extra.mime) || (msg && msg.mime) || mimeFromMediaUrl(url) || mimeFromMediaUrl(clip && clip.filename) || "";
     return {
       url,
       downloadUrl: playableMediaUrl(downloadUrlForClip(clip, url)) || url,
-      caption: msg.caption || "",
-      title: (clip && clip.title) || msg.clipTitle || (String(mime).startsWith("image/") ? "Photo" : "Video"),
+      caption: (extra && extra.caption) || (msg && msg.caption) || "",
+      title: (clip && clip.title) || (extra && extra.title) || (msg && msg.clipTitle) || (String(mime).startsWith("image/") ? "Photo" : "Video"),
       mime,
-      clipId: (clip && (clip.workspaceId || clip.id)) || msg.videoClipId || "",
+      clipId: (clip && (clip.workspaceId || clip.id)) || clipId,
     };
+  }
+  function messageVideos(msg) {
+    if (!msg) return [];
+    const extras = Array.isArray(msg.clips) ? msg.clips.filter((clip) => clip && (clip.id || clip.videoUrl)) : [];
+    if (extras.length) {
+      return extras.map((clip) => clipCardFromMessage(msg, clip)).filter(Boolean);
+    }
+    const single = clipCardFromMessage(msg);
+    return single ? [single] : [];
   }
   function videoCardHtml(video, opts) {
     if (!video || !video.url) return "";
@@ -1576,7 +1590,7 @@
       const workspace = await api("/api/workspace");
       if (Array.isArray(workspace.clips)) {
         state.clips = workspace.clips
-          .filter((clip) => clip && clip.title)
+          .filter((clip) => clip && clip.title && String(clip.status || "").toLowerCase() !== "archived")
           .map(mapWorkspaceClip)
           .map((clip) => {
             const id = clipRecordId(clip);
@@ -2948,9 +2962,9 @@
     const role = msg.role === "founder" ? "founder" : "bot";
     const who = role === "founder" ? (msg.founder || founderName()) : (msg.senderName || msg.assignedBot || "Command Studio");
     const when = formatChatTime(msg.createdAt);
-    const video = messageVideo(msg);
+    const videos = messageVideos(msg);
     const pending = msg && msg.pending ? " is-pending" : "";
-    return `<div class="studio-ops-bubble ${role}${pending}">${escapeHtml(msg.message || "")}${video ? videoCardHtml(video) : ""}<span class="meta">${escapeHtml(who)}${when ? " · " + escapeHtml(when) : ""}</span></div>`;
+    return `<div class="studio-ops-bubble ${role}${pending}">${escapeHtml(msg.message || "")}${videos.map((video) => videoCardHtml(video)).join("")}<span class="meta">${escapeHtml(who)}${when ? " · " + escapeHtml(when) : ""}</span></div>`;
   }
 
   function paintChatVideos(host) {
@@ -3201,7 +3215,7 @@
         }),
       });
       if (Array.isArray(complete.clips)) {
-        state.clips = complete.clips.filter((clip) => clip && clip.title).map(mapWorkspaceClip);
+        state.clips = complete.clips.filter((clip) => clip && clip.title && String(clip.status || "").toLowerCase() !== "archived").map(mapWorkspaceClip);
       }
       const saved = (complete.clips || []).find((clip) => clip.id === complete.uploadedClipId)
         || { id: complete.uploadedClipId, title, status: "raw", folder: uploadFolder, mime, raw_url: "", rendered_url: "", storage_path: signed.storagePath, filename: prepared.name, size_bytes: prepared.size };
@@ -3290,7 +3304,7 @@
     try {
       const workspace = await api("/api/workspace");
       if (Array.isArray(workspace.clips)) {
-        state.clips = workspace.clips.filter((clip) => clip && clip.title).map(mapWorkspaceClip);
+        state.clips = workspace.clips.filter((clip) => clip && clip.title && String(clip.status || "").toLowerCase() !== "archived").map(mapWorkspaceClip);
       }
       if (workspace.bot && Array.isArray(workspace.bot.jobs) && workspace.bot.jobs.length) {
         state.botJobs = workspace.bot.jobs;
@@ -3412,7 +3426,7 @@
         try {
           const workspace = await api("/api/workspace");
           if (Array.isArray(workspace.clips)) {
-            state.clips = workspace.clips.filter((clip) => clip && clip.title).map(mapWorkspaceClip);
+            state.clips = workspace.clips.filter((clip) => clip && clip.title && String(clip.status || "").toLowerCase() !== "archived").map(mapWorkspaceClip);
           }
         } catch { /* keep the last clip copy */ }
       }
