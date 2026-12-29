@@ -1531,13 +1531,13 @@ function mimeFromUpload(mime, filename) {
 }
 
 const STUDIO_CHAT_MODELS = [
-  "@cf/zai-org/glm-4.7-flash",
   "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+  "@cf/zai-org/glm-4.7-flash",
   "@cf/google/gemma-4-26b-a4b-it",
 ];
 const STUDIO_VISION_MODEL = "@cf/meta/llama-3.2-11b-vision-instruct";
 const STUDIO_CHAT_AI_TIMEOUT_MS = 9000;
-const STUDIO_CHAT_AI_PER_MODEL_MS = 4000;
+const STUDIO_CHAT_AI_FIRST_MODEL_MS = 7000;
 const STUDIO_VISION_TIMEOUT_MS = 1800;
 const LOOKUP_CHAT_RE = /\b(pull up|show me|show|find|open|play|bring up|look up|where(?:'s| is)|load|get me|pull)\b/i;
 const LIST_LIBRARY_RE = /\b(what(?:'s| is) (?:in )?(?:the )?(?:library|finished(?: library)?)|list (?:the )?(?:clips|videos|photos)|what (?:videos|photos|clips)|finished library|show me what(?:'s| is) in (?:the )?library)\b/i;
@@ -2017,8 +2017,8 @@ function threadChatSummary(thread) {
   return (Array.isArray(thread) ? thread : [])
     .slice(-16)
     .map((msg) => {
-      const who = msg?.role === "founder" ? (msg.founder || "Founder") : (msg.senderName || "Command Studio");
-      return `${who}: ${String(msg?.message || "").slice(0, 280)}`;
+      const who = msg?.role === "founder" ? "Founder" : "Studio";
+      return `${who} — ${String(msg?.message || "").slice(0, 280)}`;
     })
     .join("\n");
 }
@@ -2122,13 +2122,30 @@ function listClipTitles(clips) {
   return (Array.isArray(clips) ? clips : []).map((clip) => String(clip?.title || "").trim()).filter(Boolean);
 }
 
-function fallbackStudioChatReply({ actor, message, intent, attached, library, videoWork, alternatives, clipTitle, tweak, tweakClip, tweakApplied, matchedClips }) {
+function pickVariedReply(options, seedText, prior) {
+  const list = (Array.isArray(options) ? options : []).map((row) => String(row || "").trim()).filter(Boolean);
+  if (!list.length) return "";
+  const start = messageToneSeed(seedText) % list.length;
+  for (let i = 0; i < list.length; i += 1) {
+    const candidate = list[(start + i) % list.length];
+    if (!prior || candidate !== prior) return candidate;
+  }
+  return `${list[start]} Ready when you are.`;
+}
+
+function recentThreadHint(thread) {
+  const lastFounder = [...(Array.isArray(thread) ? thread : [])].reverse().find((msg) => msg && msg.role === "founder");
+  return messageSnippet(lastFounder?.message || "", 48);
+}
+
+function fallbackStudioChatReply({ actor, message, intent, attached, library, videoWork, alternatives, clipTitle, tweak, tweakClip, tweakApplied, matchedClips, thread }) {
   const name = firstNameFromActor(actor);
   const visible = visibleLibraryClips(library);
   const titles = libraryTitles(visible);
   const libraryLine = titles.length ? ` Right now I can pull up ${titles.join(", ")}.` : " The library is empty right now.";
   const snippet = messageSnippet(message);
   const targetTitle = tweakClip?.title || attached?.title || clipTitle || "";
+  const prior = lastBotReplyText(thread);
   const scoreFilter = scoreFilterFromMessage(message);
   const scoreMatches = Array.isArray(matchedClips) && matchedClips.length
     ? matchedClips
@@ -2137,12 +2154,20 @@ function fallbackStudioChatReply({ actor, message, intent, attached, library, vi
     const targets = scoreMatches.length ? scoreMatches : (attached ? [attached] : []);
     const targetTitles = listClipTitles(targets);
     if (!targetTitles.length) return `${name}, I couldn't find footage that matches that delete request.`;
-    return `I'll archive ${targetTitles.join(", ")}. Reply yes or confirm and I'll remove them from the library.`;
+    return pickVariedReply([
+      `I'll archive ${targetTitles.join(", ")}. Reply yes or confirm and I'll remove them from the library.`,
+      `These are the clips I'd archive: ${targetTitles.join(", ")}. Say yes or confirm if you want them out of the library.`,
+      `Ready to archive ${targetTitles.join(", ")}. Reply yes or confirm and I'll hide them from the library.`,
+    ], `${message}|${targetTitles.join("|")}|${prior}`, prior);
   }
   if (scoreFilter) {
     const matchTitles = listClipTitles(scoreMatches);
     if (!matchTitles.length) return `I don't see any clips that ${scoreFilterLabel(scoreFilter)}.`;
-    return `These clips ${scoreFilterLabel(scoreFilter)}: ${matchTitles.join(", ")}.`;
+    return pickVariedReply([
+      `These clips ${scoreFilterLabel(scoreFilter)}: ${matchTitles.join(", ")}.`,
+      `Here's the ${scoreFilter} set: ${matchTitles.join(", ")}.`,
+      `${matchTitles.join(", ")} ${scoreFilterLabel(scoreFilter)}.`,
+    ], `${message}|${matchTitles.join("|")}|${prior}`, prior);
   }
   if (intent === "tweak") {
     if (tweakApplied && tweak?.field && targetTitle) {
@@ -2192,41 +2217,92 @@ function fallbackStudioChatReply({ actor, message, intent, attached, library, vi
     return `Working on ${clip} now. I'll drop the finished cut here when it's ready.`;
   }
   if (GREETING_RE.test(String(message || "").trim())) {
-    const greetings = [
+    return pickVariedReply([
       `Hey ${name}. What's up?`,
       `Hey ${name}. What are we working on?`,
       `Hey ${name}. I'm here.`,
-    ];
-    return greetings[messageToneSeed(message) % greetings.length];
+    ], `${message}|${prior}`, prior);
   }
   if (COPY_IDEA_RE.test(String(message || ""))) {
     const clip = targetTitle && targetTitle !== GENERAL_EDIT_CLIP_TITLE ? ` for ${targetTitle}` : "";
     const idea = /\bhook\b/i.test(String(message || "")) ? "hook idea" : (/\bcaption\b/i.test(String(message || "")) ? "caption idea" : "copy idea");
-    return `${name}, for a ${idea}${clip} I'd keep it short, specific, and in your voice. Want a tighter caption or a punchier hook?`;
+    return pickVariedReply([
+      `${name}, for a ${idea}${clip} I'd keep it short, specific, and in your voice. Want a tighter caption or a punchier hook?`,
+      `${name}, a ${idea}${clip} should name the shop in the first second. Want it punchier or more specific?`,
+      `${name}, I'd write that ${idea}${clip} like a text: short, plain, and in your voice.`,
+    ], `${message}|${idea}|${prior}`, prior);
   }
   const clipRef = String(message || "").match(/\bclip\s*\d+\b/i);
   if (clipRef) {
-    return `${name}, I can pull up ${clipRef[0]} if you want a take on the cut.`;
+    return pickVariedReply([
+      `${name}, I can pull up ${clipRef[0]} if you want a take on the cut.`,
+      `${name}, want me to open ${clipRef[0]} and tell you what I see?`,
+      `${name}, ${clipRef[0]} is easy to pull up if you want notes on the open.`,
+    ], `${message}|${clipRef[0]}|${prior}`, prior);
   }
   if (/\?$/.test(String(message || "").trim()) || /^(what|why|how|who|when|where|can|could|should|do|did|is|are)\b/i.test(String(message || "").trim())) {
-    return titles.length
-      ? `${name}, I can pull up ${titles.join(", ")} or make a caption change if you name the clip.`
-      : `${name}, name the clip and I'll pull it up.`;
+    return pickVariedReply([
+      `${name}, tell me the clip title and I'll answer that from the cut.`,
+      `${name}, I can look at the selected clip and give you a straight take.`,
+      `${name}, name the video and I'll pull it up before I weigh in.`,
+    ], `${message}|${recentThreadHint(thread)}|${prior}`, prior);
   }
-  return titles.length
-    ? `${name}, I can pull up ${titles.join(", ")}.`
-    : `${name}, drop a photo or video here and I'll take it from there.`;
+  if (/\b(thanks|thank you|thx)\b/i.test(String(message || ""))) {
+    return pickVariedReply([
+      `Anytime, ${name}.`,
+      `You got it, ${name}.`,
+      `Happy to, ${name}.`,
+    ], `${message}|${prior}`, prior);
+  }
+  if (/\b(sounds good|ok cool|okay|alright|that works|keep going|got it)\b/i.test(String(message || ""))) {
+    return pickVariedReply([
+      `${name}, cool. What should we do next?`,
+      `${name}, I'm with you. Want to keep going on this thread?`,
+      `${name}, got it. Say the next change when you're ready.`,
+      `${name}, alright. I can stay on this clip or switch.`,
+      `${name}, works for me. What's the next move?`,
+    ], `${message}|${recentThreadHint(thread)}|${prior}`, prior);
+  }
+  return pickVariedReply([
+    `${name}, I'm here. What do you want to do with this clip?`,
+    `${name}, got it. Tell me the next change in a sentence.`,
+    `${name}, I can stay with this thread. What's the next move?`,
+    `${name}, ready when you are. Open a clip or tell me what to change.`,
+    `${name}, I'm listening. What should we tackle next?`,
+  ], `${message}|${recentThreadHint(thread)}|${prior}`, prior);
+}
+
+function textFromAiContent(content) {
+  if (typeof content === "string") return content.trim();
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => {
+      if (typeof part === "string") return part;
+      if (part && typeof part.text === "string") return part.text;
+      return "";
+    })
+    .join("")
+    .trim();
 }
 
 function extractAiText(result) {
   if (!result) return "";
-  if (typeof result === "string") return result;
-  if (typeof result.response === "string") return result.response;
+  if (typeof result === "string") return result.trim();
+  if (typeof result.response === "string" && result.response.trim()) return result.response.trim();
   const choice = Array.isArray(result.choices) ? result.choices[0] : null;
-  if (typeof choice?.message?.content === "string") return choice.message.content;
-  if (typeof choice?.text === "string") return choice.text;
-  if (typeof result.result?.response === "string") return result.result.response;
+  const fromChoice = textFromAiContent(choice?.message?.content);
+  if (fromChoice) return fromChoice;
+  if (typeof choice?.text === "string" && choice.text.trim()) return choice.text.trim();
+  if (typeof result.result?.response === "string" && result.result.response.trim()) return result.result.response.trim();
   return "";
+}
+
+function stripStudioChatSpeakerLabel(text) {
+  return String(text || "").replace(/^(command studio|studio|assistant|bot)\s*:\s*/i, "").trim();
+}
+
+function isReasoningStudioChatModel(model) {
+  return /glm-4\.7-flash|gemma-4-26b/i.test(String(model || ""));
 }
 
 function studioChatSystemPrompt() {
@@ -2243,40 +2319,48 @@ function studioChatSystemPrompt() {
     "If this is video or audio work, confirm the exact tweak and clip in one sentence. Do not claim the render is finished.",
     "If they are asking a question, brainstorming, or requesting caption or hook ideas, just answer. Do not start a render.",
     "Joe Allen IV, Samuel Milner, and Casey Adams are the three founders. Use the signed-in founder when they say me.",
+    "Reply with the message only. Do not prefix it with Command Studio, Bot, or your name.",
+    "If facts list specific clip titles, mention every one of those titles and do not invent others.",
   ].join(" ");
 }
 
 async function runStudioChatModel(env, messages) {
-  if (!env?.AI || typeof env.AI.run !== "function") return "";
+  if (!env?.AI || typeof env.AI.run !== "function") return { text: "", model: "fallback" };
   const deadline = Date.now() + STUDIO_CHAT_AI_TIMEOUT_MS;
-  for (const model of STUDIO_CHAT_MODELS) {
+  for (let index = 0; index < STUDIO_CHAT_MODELS.length; index += 1) {
+    const model = STUDIO_CHAT_MODELS[index];
     const remaining = deadline - Date.now();
     if (remaining < 200) break;
-    const budget = Math.min(STUDIO_CHAT_AI_PER_MODEL_MS, remaining);
+    const backupsLeft = STUDIO_CHAT_MODELS.length - index;
+    const budget = index === 0
+      ? Math.min(STUDIO_CHAT_AI_FIRST_MODEL_MS, remaining)
+      : Math.max(200, Math.floor(remaining / backupsLeft));
+    const input = {
+      messages,
+      max_tokens: 220,
+      temperature: 0.55,
+    };
+    if (isReasoningStudioChatModel(model)) input.chat_template_kwargs = { enable_thinking: false };
     try {
       const result = await Promise.race([
-        env.AI.run(model, {
-          messages,
-          max_tokens: 220,
-          temperature: 0.55,
-        }),
+        env.AI.run(model, input),
         new Promise((_, reject) => {
           setTimeout(() => reject(new Error("ai-timeout")), budget);
         }),
       ]);
-      const text = sanitizeStudioChatReply(extractAiText(result));
-      if (text) return text;
+      const text = sanitizeStudioChatReply(stripStudioChatSpeakerLabel(extractAiText(result)));
+      if (text) return { text, model };
     } catch {
       // Try the next model with whatever budget remains.
     }
   }
-  return "";
+  return { text: "", model: "fallback" };
 }
 
-function studioChatMessages({ actor, message, intent, thread, library, socials, clipTitle, attached, videoWork, alternatives, visuals, jobs, tweak, tweakClip, tweakApplied }) {
+function studioChatMessages({ actor, message, intent, thread, library, socials, clipTitle, attached, videoWork, alternatives, visuals, jobs, tweak, tweakClip, tweakApplied, facts }) {
   const history = (Array.isArray(thread) ? thread : []).slice(-16).map((msg) => ({
     role: msg?.role === "founder" ? "user" : "assistant",
-    content: `${msg?.role === "founder" ? (msg.founder || "Founder") : (msg.senderName || "Command Studio")}: ${String(msg?.message || "").slice(0, 280)}`,
+    content: String(msg?.message || "").slice(0, 280),
   }));
   return [
     {
@@ -2301,6 +2385,9 @@ function studioChatMessages({ actor, message, intent, thread, library, socials, 
         tweakClip ? `Tweak clip: ${tweakClip.title} (${tweakClip.id})` : "",
         tweak ? `Requested tweak: ${tweak.field} -> ${tweak.value}${tweakApplied ? " (saved)" : ""}` : "",
         Array.isArray(alternatives) && alternatives.length ? `Close options: ${alternatives.map((clip) => clip.title).join(", ")}` : "",
+        facts?.summary ? `Facts: ${facts.summary}` : "",
+        Array.isArray(facts?.titles) && facts.titles.length ? `Required clip titles: ${facts.titles.join(", ")}` : "",
+        facts?.needsConfirm ? "Ask the founder to reply yes or confirm before archiving." : "",
         `Founder message: ${message}`,
       ].filter(Boolean).join("\n"),
     },
@@ -2317,7 +2404,7 @@ function ensureHelpfulStudioReply(text, { actor, intent, attached, library, alte
   const prior = lastBotReplyText(thread);
   if (!reply || CANNED_STUDIO_MENU_RE.test(reply) || (prior && reply === prior)) {
     reply = sanitizeStudioChatReply(fallbackStudioChatReply({
-      actor, message, intent, attached, library, videoWork, alternatives, clipTitle, tweak, tweakClip, tweakApplied,
+      actor, message, intent, attached, library, videoWork, alternatives, clipTitle, tweak, tweakClip, tweakApplied, thread,
     }));
   }
   if (prior && reply === prior) {
@@ -2335,15 +2422,21 @@ function ensureHelpfulStudioReply(text, { actor, intent, attached, library, alte
   return reply;
 }
 
-async function composeStudioChatReply({ env, actor, message, intent, thread, library, socials, clipTitle, attached, videoWork, alternatives, visuals, jobs, tweak, tweakClip, tweakApplied }) {
-  const aiText = await runStudioChatModel(env, studioChatMessages({
-    actor, message, intent, thread, library, socials, clipTitle, attached, videoWork, alternatives, visuals, jobs, tweak, tweakClip, tweakApplied,
+async function composeStudioChatReply({ env, actor, message, intent, thread, library, socials, clipTitle, attached, videoWork, alternatives, visuals, jobs, tweak, tweakClip, tweakApplied, facts }) {
+  const ai = await runStudioChatModel(env, studioChatMessages({
+    actor, message, intent, thread, library, socials, clipTitle, attached, videoWork, alternatives, visuals, jobs, tweak, tweakClip, tweakApplied, facts,
   }));
-  return ensureHelpfulStudioReply(aiText || fallbackStudioChatReply({
-    actor, message, intent, attached, library, videoWork, alternatives, clipTitle, tweak, tweakClip, tweakApplied,
-  }), {
+  const fallback = fallbackStudioChatReply({
+    actor, message, intent, attached, library, videoWork, alternatives, clipTitle, tweak, tweakClip, tweakApplied, thread,
+  });
+  const requiredTitles = Array.isArray(facts?.titles) ? facts.titles.filter(Boolean) : [];
+  const aiUsable = Boolean(ai.text)
+    && requiredTitles.every((title) => ai.text.includes(title))
+    && (!facts?.needsConfirm || /\b(yes|confirm)\b/i.test(ai.text));
+  const text = ensureHelpfulStudioReply(aiUsable ? ai.text : fallback, {
     actor, intent, attached, library, alternatives, message, videoWork, clipTitle, thread, tweak, tweakClip, tweakApplied,
   });
+  return { text, model: aiUsable ? ai.model : "fallback" };
 }
 
 async function loadChatLibrary(token) {
@@ -2675,6 +2768,7 @@ async function writeStudioEdit(token, actor, request, env, ctx) {
   let attached = null;
   let signedClips = [];
   let replyText = "";
+  let replyModel = "fallback";
   let pendingDeleteNext = pendingDelete || null;
   const founderActor = Boolean(founderFromActor(actor) || FOUNDER_NAMES[String(actor?.email || "").toLowerCase()]);
 
@@ -2690,14 +2784,38 @@ async function writeStudioEdit(token, actor, request, env, ctx) {
     library = library.filter((clip) => !archived.some((row) => row.id === clip.id));
     pendingDeleteNext = null;
     const titles = listClipTitles(archived);
+    const phrased = await composeStudioChatReply({
+      env, actor, message, intent, thread, library, socials: current.socials, clipTitle, attached, videoWork, alternatives: [], visuals: current.visuals, jobs: recentJobs,
+      facts: {
+        titles,
+        summary: titles.length
+          ? `Archived these clips and hid them from the library. Files stay in storage: ${titles.join(", ")}.`
+          : "Those clips were already out of the library.",
+      },
+    });
     replyText = titles.length
-      ? `Archived ${titles.join(", ")}. They're out of the library, and the files are still in storage.`
-      : "Those clips were already out of the library.";
+      ? phrased.text
+      : (phrased.model === "fallback" ? "Those clips were already out of the library." : phrased.text);
+    if (titles.length && !titles.every((title) => replyText.includes(title))) {
+      replyText = fallbackStudioChatReply({ actor, message, intent, library, thread, matchedClips: archived });
+      replyModel = "fallback";
+    } else {
+      replyModel = phrased.model;
+    }
+    if (titles.length && !/archiv/i.test(replyText)) {
+      replyText = `Archived ${titles.join(", ")}. They're out of the library, and the files are still in storage.`;
+      replyModel = "fallback";
+    }
   } else if (pendingDelete && isDeleteCancel(message)) {
     intent = "delete";
     videoWork = false;
     pendingDeleteNext = null;
-    replyText = "Okay, I left those clips in the library.";
+    const phrased = await composeStudioChatReply({
+      env, actor, message, intent, thread, library, socials: current.socials, clipTitle, attached, videoWork, alternatives: [], visuals: current.visuals, jobs: recentJobs,
+      facts: { summary: "The founder cancelled the pending archive. Leave the clips in the library." },
+    });
+    replyText = phrased.text || "Okay, I left those clips in the library.";
+    replyModel = phrased.model;
   } else if (intent === "delete" || isStudioDeleteRequest(message)) {
     intent = "delete";
     videoWork = false;
@@ -2715,7 +2833,20 @@ async function writeStudioEdit(token, actor, request, env, ctx) {
         requestedBy: actor.email || actor.actor,
         createdAt: new Date().toISOString(),
       };
-      replyText = `I'll archive ${titles.join(", ")}. Reply yes or confirm and I'll remove them from the library.`;
+      const phrased = await composeStudioChatReply({
+        env, actor, message, intent, thread, library, socials: current.socials, clipTitle, attached, videoWork, alternatives: targets.slice(1), visuals: current.visuals, jobs: recentJobs,
+        facts: {
+          titles,
+          needsConfirm: true,
+          summary: `Do not archive yet. List exactly these clips and ask for yes or confirm: ${titles.join(", ")}.`,
+        },
+      });
+      replyText = phrased.text;
+      replyModel = phrased.model;
+      if (!titles.every((title) => replyText.includes(title)) || !/\b(yes|confirm)\b/i.test(replyText)) {
+        replyText = fallbackStudioChatReply({ actor, message, intent, library, thread, matchedClips: targets });
+        replyModel = "fallback";
+      }
     }
   } else if (isStudioScoreLookup(message) || scoreFilterFromMessage(message)) {
     intent = "lookup";
@@ -2726,9 +2857,25 @@ async function writeStudioEdit(token, actor, request, env, ctx) {
     signedClips = await signChatClips(token, matches);
     attached = signedClips[0] || null;
     const titles = listClipTitles(matches);
-    replyText = titles.length
-      ? `These clips ${scoreFilterLabel(filter)}: ${titles.join(", ")}.`
-      : `I don't see any clips that ${scoreFilterLabel(filter)}.`;
+    const phrased = await composeStudioChatReply({
+      env, actor, message, intent, thread, library, socials: current.socials, clipTitle, attached, videoWork, alternatives: matches.slice(1), visuals: current.visuals, jobs: recentJobs,
+      facts: {
+        titles,
+        summary: titles.length
+          ? `List exactly these clips that ${scoreFilterLabel(filter)}: ${titles.join(", ")}.`
+          : `No clips ${scoreFilterLabel(filter)}.`,
+      },
+    });
+    replyText = phrased.text;
+    replyModel = phrased.model;
+    if (titles.length && !titles.every((title) => replyText.includes(title))) {
+      replyText = fallbackStudioChatReply({ actor, message, intent, library, thread, matchedClips: matches });
+      replyModel = "fallback";
+    }
+    if (!titles.length && !replyText) {
+      replyText = `I don't see any clips that ${scoreFilterLabel(filter)}.`;
+      replyModel = "fallback";
+    }
   } else {
     lookup = intent === "lookup"
       ? resolveLibraryLookup(message, library, lookupHint)
@@ -2746,7 +2893,7 @@ async function writeStudioEdit(token, actor, request, env, ctx) {
     const matched = lookup.match || (intent === "tweak" ? tweakClip : null);
     attached = matched ? await signChatClip(token, matched) : null;
     if (attached) signedClips = [attached];
-    replyText = await composeStudioChatReply({
+    const phrased = await composeStudioChatReply({
       env,
       actor,
       message,
@@ -2764,6 +2911,8 @@ async function writeStudioEdit(token, actor, request, env, ctx) {
       tweakClip,
       tweakApplied,
     });
+    replyText = phrased.text;
+    replyModel = phrased.model;
   }
 
   if (pendingDeleteNext) current.pendingDeletes = { ...(current.pendingDeletes || {}), [clipId]: pendingDeleteNext };
@@ -2784,6 +2933,7 @@ async function writeStudioEdit(token, actor, request, env, ctx) {
     fastPathAck: true,
     initialAck: videoWork,
     intent,
+    model: replyModel,
   };
   if (videoWork) {
     botMsg.status = "working";
@@ -4573,6 +4723,9 @@ export {
   classifyStudioChatIntent,
   clipHasQualityScore,
   scoreFilterFromMessage,
+  extractAiText,
+  stripStudioChatSpeakerLabel,
+  STUDIO_CHAT_MODELS,
   parseMetadataTweak,
   isMetadataTweakRequest,
   matchLibraryClip,

@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import {
   classifyStudioChatIntent,
+  extractAiText,
   fallbackStudioChatReply,
   parseMetadataTweak,
+  stripStudioChatSpeakerLabel,
+  STUDIO_CHAT_MODELS,
   writeStudioEdit,
 } from "../index.js";
 
@@ -382,6 +385,85 @@ describe("writeStudioEdit conversation", () => {
         library: LIBRARY,
       }),
     );
+  });
+});
+
+describe("studio chat model parsing and reply variety", () => {
+  it("puts llama first and reads reasoning-model null content as missing", () => {
+    assert.equal(STUDIO_CHAT_MODELS[0], "@cf/meta/llama-3.3-70b-instruct-fp8-fast");
+    assert.equal(extractAiText({
+      choices: [{ message: { content: null }, finish_reason: "length" }],
+    }), "");
+    assert.equal(extractAiText({
+      response: "",
+      choices: [{ message: { content: [{ type: "text", text: "Pulled up IMG_2048." }] } }],
+    }), "Pulled up IMG_2048.");
+    assert.equal(extractAiText({ response: "Here's ESOP kitchen table." }), "Here's ESOP kitchen table.");
+    assert.equal(stripStudioChatSpeakerLabel("Command Studio: Want me to open the kitchen clip?"), "Want me to open the kitchen clip?");
+    assert.equal(stripStudioChatSpeakerLabel("Bot: Ready when you are."), "Ready when you are.");
+  });
+
+  it("calls llama first and skips a null-content reasoning reply", async () => {
+    const harness = makeHarness();
+    harness.env.AI.run = async (model, input) => {
+      harness.aiCalls.push({ model, input });
+      if (/llama-3.3-70b/i.test(String(model))) {
+        return { choices: [{ message: { content: null }, finish_reason: "length" }] };
+      }
+      return { response: "Command Studio: The shop hook can open on the storefront." };
+    };
+    try {
+      const { payload } = await postChat(harness, "give me a hook idea");
+      assert.equal(harness.aiCalls[0].model, "@cf/meta/llama-3.3-70b-instruct-fp8-fast");
+      assert.ok(harness.aiCalls.some((call) => /glm-4.7-flash|gemma-4-26b/i.test(String(call.model))));
+      const backup = harness.aiCalls.find((call) => /glm-4.7-flash|gemma-4-26b/i.test(String(call.model)));
+      assert.equal(backup.input?.chat_template_kwargs?.enable_thinking, false);
+      assert.equal(payload.reply.message.startsWith("Command Studio:"), false);
+      assert.match(payload.reply.message, /shop hook|storefront/i);
+      assert.equal(payload.reply.model, backup.model);
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it("formats history without speaker labels and stores the llama model id", async () => {
+    const harness = makeHarness();
+    try {
+      const first = await postChat(harness, "hey what's up");
+      assert.equal(first.payload.reply.model, "@cf/meta/llama-3.3-70b-instruct-fp8-fast");
+      await postChat(harness, "give me a hook idea");
+      const chatCall = [...harness.aiCalls].reverse().find((call) => Array.isArray(call.input?.messages));
+      const history = chatCall.input.messages.filter((msg) => msg.role === "user" || msg.role === "assistant");
+      for (const msg of history) {
+        assert.doesNotMatch(String(msg.content || ""), /^(Command Studio|Joe Allen IV|Founder|Bot):/i);
+      }
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it("gives five distinct generic fallbacks without listing the full library", async () => {
+    const harness = makeHarness({ ai: false });
+    const messages = [
+      "sounds good",
+      "ok cool",
+      "let's keep going",
+      "that works for me",
+      "alright then",
+    ];
+    try {
+      const replies = [];
+      for (const message of messages) {
+        const { payload } = await postChat(harness, message);
+        replies.push(payload.reply.message);
+        assert.equal(payload.reply.model, "fallback");
+        assert.equal(payload.reply.message.includes("ESOP kitchen table") && payload.reply.message.includes("IMG_2048"), false);
+        assert.doesNotMatch(payload.reply.message, /I can pull up ESOP kitchen table, IMG_2048/i);
+      }
+      assert.equal(new Set(replies).size, 5);
+    } finally {
+      harness.restore();
+    }
   });
 });
 
