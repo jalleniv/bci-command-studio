@@ -107,6 +107,7 @@
     stickChatBottom: false,
     chatDraft: "",
     clips: [],
+    rawVault: [],
     clipCaptionDrafts: {},
     clipCaptionDirty: {},
     clipCaptionNote: "",
@@ -395,7 +396,7 @@
   function mapWorkspaceClip(clip) {
     return {
       id: String(clip.id || clipIdFromTitle(clip.title)),
-      title: String(clip.title).trim(),
+      title: String(clip.title || clip.filename || "").trim(),
       url: clip.rendered_url || clip.raw_url || "",
       workspaceId: clip.id,
       filename: clip.filename || "",
@@ -416,7 +417,39 @@
       storagePath: clip.storage_path || clip.storagePath || "",
       sizeBytes: clip.size_bytes || clip.sizeBytes || 0,
       durationSec: clip.duration_sec || clip.durationSec || null,
+      tags: Array.isArray(clip.tags) ? clip.tags : [],
     };
+  }
+  function isVaultOnlyClip(clip) {
+    if (!clip) return false;
+    if (String(clip.status || "").toLowerCase() === "raw_vault") return true;
+    const tags = Array.isArray(clip.tags) ? clip.tags : [];
+    return tags.some((tag) => String(tag || "").toLowerCase() === "raw-vault");
+  }
+  function libraryWorkspaceClips(clips) {
+    return (Array.isArray(clips) ? clips : [])
+      .filter((clip) => clip && clip.title && String(clip.status || "").toLowerCase() !== "archived" && !isVaultOnlyClip(clip))
+      .map(mapWorkspaceClip);
+  }
+  function applyWorkspacePayload(workspace, opts) {
+    if (!workspace || typeof workspace !== "object") return;
+    if (Array.isArray(workspace.clips)) {
+      state.clips = libraryWorkspaceClips(workspace.clips);
+      if (opts && opts.keepCaptionDrafts) {
+        state.clips = state.clips.map((clip) => {
+          const id = clipRecordId(clip);
+          if (id && state.clipCaptionDirty[id] && Object.prototype.hasOwnProperty.call(state.clipCaptionDrafts, id)) {
+            return { ...clip, caption: state.clipCaptionDrafts[id] };
+          }
+          return clip;
+        });
+      }
+    }
+    if (Array.isArray(workspace.rawVault)) {
+      state.rawVault = workspace.rawVault.filter((clip) => clip && (clip.title || clip.filename)).map(mapWorkspaceClip);
+    } else if (Array.isArray(workspace.clips)) {
+      state.rawVault = (state.clips || []).slice();
+    }
   }
   function formatBytes(bytes) {
     const size = Number(bytes) || 0;
@@ -622,8 +655,8 @@
       method: "POST",
       body: JSON.stringify({ action: "caption", id, caption }),
     });
-    if (Array.isArray(data.clips)) {
-      state.clips = data.clips.filter((clip) => clip && clip.title && String(clip.status || "").toLowerCase() !== "archived").map(mapWorkspaceClip);
+    if (Array.isArray(data.clips) || Array.isArray(data.rawVault)) {
+      applyWorkspacePayload(data);
     }
     applyClipCaptionLocal(id, caption);
     delete state.clipCaptionDirty[id];
@@ -933,7 +966,7 @@
   function rawVaultClips() {
     const query = String(state.rawVaultQuery || "").trim().toLowerCase();
     const filter = state.rawVaultFilter || "all";
-    return (state.clips || []).filter((clip) => {
+    return (state.rawVault && state.rawVault.length ? state.rawVault : (state.clips || [])).filter((clip) => {
       const kind = rawVaultKind(clip);
       if (!kind) return false;
       if (filter === "footage" && kind !== "footage") return false;
@@ -1141,7 +1174,9 @@
   function clipByAnyId(id) {
     const key = String(id || "").trim();
     if (!key) return null;
-    return collectClips({ allowEmpty: true }).find((clip) => clip.id === key || clip.workspaceId === key || clipIdFromTitle(clip.title) === key) || null;
+    return collectClips({ allowEmpty: true }).find((clip) => clip.id === key || clip.workspaceId === key || clipIdFromTitle(clip.title) === key)
+      || (state.rawVault || []).find((clip) => clip.id === key || clip.workspaceId === key || clipIdFromTitle(clip.title) === key)
+      || null;
   }
   function videoUrlForClip(clip) {
     if (!clip) return "";
@@ -1588,18 +1623,7 @@
     }
     try {
       const workspace = await api("/api/workspace");
-      if (Array.isArray(workspace.clips)) {
-        state.clips = workspace.clips
-          .filter((clip) => clip && clip.title && String(clip.status || "").toLowerCase() !== "archived")
-          .map(mapWorkspaceClip)
-          .map((clip) => {
-            const id = clipRecordId(clip);
-            if (id && state.clipCaptionDirty[id] && Object.prototype.hasOwnProperty.call(state.clipCaptionDrafts, id)) {
-              return { ...clip, caption: state.clipCaptionDrafts[id] };
-            }
-            return clip;
-          });
-      }
+      applyWorkspacePayload(workspace, { keepCaptionDrafts: true });
     } catch { /* clip list can still come from the page */ }
     try {
       const edits = await api("/api/studio/edits");
@@ -1916,6 +1940,7 @@
       state.rawVaultError || "",
       state.rawVaultStatus || "",
       (state.clips || []).map((clip) => [clip.id, clip.rawUrl, clip.mime, clip.storagePath].join(":")).join(","),
+      (state.rawVault || []).map((clip) => [clip.id, clip.rawUrl, clip.mime, clip.storagePath, clip.status].join(":")).join(","),
     ].join("|");
     if (host.dataset.view === state.view && host.dataset.sig === signature && host.innerHTML) return;
     const draftEl = host.querySelector("#studio-ops-chat-input");
@@ -2901,7 +2926,7 @@
         state.rawVaultStatus = status;
         const statusEl = document.getElementById("studio-ops-vault-status");
         if (statusEl) statusEl.textContent = status;
-      });
+      }, { vaultOnly: true });
       state.rawVaultStatus = "Saved " + ((saved && (saved.filename || saved.title)) || file.name) + " to Raw Vault";
       state.rawVaultError = "";
       if (rawVaultKind(saved) === "audio") state.rawVaultFilter = "audio";
@@ -3169,13 +3194,14 @@
     await sendEdit(host);
   }
 
-  async function uploadStudioFile(file, folder, onStatus) {
+  async function uploadStudioFile(file, folder, onStatus, opts) {
     const prepared = await prepareStudioFile(file);
     const mime = mimeFromFile(prepared);
     if (!prepared.size) throw new Error("That file is empty.");
     if (prepared.size > MAX_UPLOAD_BYTES) throw new Error("File must be between 1 byte and 50 MB.");
     const uploadFolder = CLIP_FOLDERS.includes(folder) ? folder : DEFAULT_UPLOAD_FOLDER;
     const title = titleFromFilename(prepared.name);
+    const vaultOnly = Boolean(opts && opts.vaultOnly);
     const report = (status) => { if (typeof onStatus === "function") onStatus(status); };
     state.uploadBusy = true;
     try {
@@ -3212,25 +3238,32 @@
           width: meta.width,
           height: meta.height,
           thumbBase64: meta.thumbBase64,
+          vaultOnly,
         }),
       });
-      if (Array.isArray(complete.clips)) {
-        state.clips = complete.clips.filter((clip) => clip && clip.title && String(clip.status || "").toLowerCase() !== "archived").map(mapWorkspaceClip);
-      }
-      const saved = (complete.clips || []).find((clip) => clip.id === complete.uploadedClipId)
-        || { id: complete.uploadedClipId, title, status: "raw", folder: uploadFolder, mime, raw_url: "", rendered_url: "", storage_path: signed.storagePath, filename: prepared.name, size_bytes: prepared.size };
+      applyWorkspacePayload(complete);
+      const saved = (complete.rawVault || []).find((clip) => clip.id === complete.uploadedClipId)
+        || (complete.clips || []).find((clip) => clip.id === complete.uploadedClipId)
+        || { id: complete.uploadedClipId, title, status: vaultOnly ? "raw_vault" : "raw", folder: uploadFolder, mime, raw_url: "", rendered_url: "", storage_path: signed.storagePath, filename: prepared.name, size_bytes: prepared.size, tags: vaultOnly ? ["raw-vault"] : [] };
       const mapped = mapWorkspaceClip({
         ...saved,
         title: saved.title || title,
-        status: saved.status || "raw",
+        status: saved.status || (vaultOnly ? "raw_vault" : "raw"),
         folder: saved.folder || uploadFolder,
         mime: saved.mime || mime,
         storage_path: saved.storage_path || signed.storagePath,
         filename: saved.filename || prepared.name,
         size_bytes: saved.size_bytes || prepared.size,
       });
-      if (!state.clips.some((clip) => clip.workspaceId === mapped.workspaceId || clip.id === mapped.id)) {
+      if (vaultOnly || isVaultOnlyClip(mapped)) {
+        if (!(state.rawVault || []).some((clip) => clip.workspaceId === mapped.workspaceId || clip.id === mapped.id)) {
+          state.rawVault = [mapped, ...(state.rawVault || [])];
+        }
+      } else if (!state.clips.some((clip) => clip.workspaceId === mapped.workspaceId || clip.id === mapped.id)) {
         state.clips = [mapped, ...(state.clips || [])];
+        if (!(state.rawVault || []).some((clip) => clip.workspaceId === mapped.workspaceId || clip.id === mapped.id) && rawVaultKind(mapped)) {
+          state.rawVault = [mapped, ...(state.rawVault || [])];
+        }
       }
       return mapped;
     } finally {
@@ -3303,9 +3336,7 @@
     } catch { /* keep the local shared copy */ }
     try {
       const workspace = await api("/api/workspace");
-      if (Array.isArray(workspace.clips)) {
-        state.clips = workspace.clips.filter((clip) => clip && clip.title && String(clip.status || "").toLowerCase() !== "archived").map(mapWorkspaceClip);
-      }
+      applyWorkspacePayload(workspace);
       if (workspace.bot && Array.isArray(workspace.bot.jobs) && workspace.bot.jobs.length) {
         state.botJobs = workspace.bot.jobs;
       }
@@ -3425,9 +3456,7 @@
       if (data.tweakApplied) {
         try {
           const workspace = await api("/api/workspace");
-          if (Array.isArray(workspace.clips)) {
-            state.clips = workspace.clips.filter((clip) => clip && clip.title && String(clip.status || "").toLowerCase() !== "archived").map(mapWorkspaceClip);
-          }
+          applyWorkspacePayload(workspace);
         } catch { /* keep the last clip copy */ }
       }
       const latest = state.edits[clipId] || [];

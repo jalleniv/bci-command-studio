@@ -429,6 +429,7 @@ function buildRoutinePrompt(conn) {
     `2. event === "clip.ingest"`,
     `   - Mark running: POST ${base}/api/bot/jobs/<jobId>/status with { "status": "running" }.`,
     `   - Read approved team rules from: GET ${base}/api/learning/feed.json?status=approved (with X-Studio-Bot-Token header).`,
+    `   - Save every raw source file to the Raw Vault via POST /api/bot/raw-vault (compress to <=50 MB H.264 1080x1920 if larger; tone-map HLG to SDR) before editing.`,
     `   - Download the uploaded raw clip (follows 302 redirect to Storage):`,
     `     curl -sSL -H "X-Studio-Bot-Token: ${conn.callback_token}" "${base}/api/bot/clips/<targetId>/file" -o /tmp/clip-<targetId>.mp4`,
     `   - Transcribe the audio with word-level timestamps: [{ "id": "w1", "text": "...", "start": 0.0, "end": 0.35, "mistake": false }, ...].`,
@@ -461,6 +462,8 @@ function buildRoutinePrompt(conn) {
     `     GET ${base}/api/bot/edits?clipId=<targetId>`,
     `     Headers: X-Studio-Bot-Token: ${conn.callback_token}`,
     `   - Download the clip when payload.metadata.clipId is a real clip: GET ${base}/api/bot/clips/<targetId>/file.`,
+    `   - Save every raw source file to the Raw Vault via POST /api/bot/raw-vault (compress to <=50 MB H.264 1080x1920 if larger; tone-map HLG to SDR) before editing.`,
+    `   - If payload.metadata.rawVaultPending lists Dropbox or other https source links, download each one and upload a <=50 MB copy with POST ${base}/api/bot/raw-vault (multipart fields file, title, optional filename, source, createdBy).`,
     `   - Apply the founder instructions in payload.metadata.message, then upload the finished MP4 to POST ${base}/api/bot/clips/<targetId>/render when a render is needed.`,
     `   - If payload.metadata.initialAckPosted is true, Command Studio already posted the first Video Edit Chat reply. Do not post another acknowledgement or "starting work" message.`,
     `   - Reply in the same Video Edit Chat thread so all three founders see it when the render is actually done, or if a real progress update is needed:`,
@@ -504,6 +507,7 @@ function buildCallbackEndpoints(base, eventType, targetId) {
     recordOutcome: `${clean}/api/bot/learning/outcome`,
     proposeLesson: `${clean}/api/bot/learning/lesson`,
     edits: `${clean}/api/bot/edits`,
+    rawVault: `${clean}/api/bot/raw-vault`,
   };
   if (targetId && eventType === "clip.edit_request") {
     return {
@@ -512,6 +516,7 @@ function buildCallbackEndpoints(base, eventType, targetId) {
       editReply: `${clean}/api/bot/edits/${encodeURIComponent(targetId)}/reply`,
       downloadClip: `${clean}/api/bot/clips/${targetId}/file`,
       render: `${clean}/api/bot/clips/${targetId}/render`,
+      rawVault: `${clean}/api/bot/raw-vault`,
     };
   }
   if (targetId && (eventType === "clip.ingest" || eventType === "clip.cuts_updated" || eventType === "clip.render")) {
@@ -520,6 +525,7 @@ function buildCallbackEndpoints(base, eventType, targetId) {
       downloadClip: `${clean}/api/bot/clips/${targetId}/file`,
       ingest: `${clean}/api/bot/clips/${targetId}/ingest`,
       render: `${clean}/api/bot/clips/${targetId}/render`,
+      rawVault: `${clean}/api/bot/raw-vault`,
     };
   }
   if (targetId && eventType === "winner.double_down") {
@@ -805,8 +811,7 @@ async function loadWorkspace(token, actor) {
     }
   }
   const signedMap = await signStorageUrls(token, toSign, 3600);
-
-  const enrichedClips = visibleLibraryClips(clips).map((c) => {
+  const enrichClip = (c) => {
     const renderedUrl = c.render_path ? signedMap.get(c.render_path) || null : null;
     return {
       ...c,
@@ -817,7 +822,10 @@ async function loadWorkspace(token, actor) {
       rendered_url: renderedUrl,
       rendered_download_url: renderedUrl ? `${renderedUrl}&download=${encodeURIComponent(c.id + "-edited.mp4")}` : null,
     };
-  });
+  };
+
+  const enrichedClips = visibleLibraryClips(clips).map(enrichClip);
+  const rawVault = rawVaultClipsFromRows(clips).map(enrichClip);
 
   return {
     me: actor,
@@ -835,6 +843,7 @@ async function loadWorkspace(token, actor) {
       },
     },
     clips: enrichedClips,
+    rawVault,
     winners,
     checklist,
     learning: {
@@ -1701,8 +1710,73 @@ function isArchivedClip(clip) {
   return String(clip?.status || "").trim().toLowerCase() === "archived" || Boolean(clip?.deleted_at);
 }
 
+function clipTags(clip) {
+  return Array.isArray(clip?.tags) ? clip.tags.map((tag) => String(tag || "").trim().toLowerCase()).filter(Boolean) : [];
+}
+
+function isVaultOnlyClip(clip) {
+  const status = String(clip?.status || "").trim().toLowerCase();
+  return status === "raw_vault" || clipTags(clip).includes("raw-vault");
+}
+
 function visibleLibraryClips(clips) {
-  return (Array.isArray(clips) ? clips : []).filter((clip) => clip && clip.id && !isArchivedClip(clip));
+  return (Array.isArray(clips) ? clips : []).filter((clip) => clip && clip.id && !isArchivedClip(clip) && !isVaultOnlyClip(clip));
+}
+
+function isRawVaultMedia(clip) {
+  if (!clip || clip.sample || !clip.id) return false;
+  const storagePath = String(clip.storage_path || clip.storagePath || "");
+  if (!storagePath.startsWith("raw/")) return false;
+  const mime = String(clip.mime || mimeFromFilename(clip.filename) || "").toLowerCase();
+  const filename = String(clip.filename || "").toLowerCase();
+  if (mime.startsWith("image/") || filename.endsWith(".svg") || mime === "image/svg+xml") return false;
+  if (mime.startsWith("audio/") || /\.(m4a|mp3|wav|aac|ogg|oga|flac)$/.test(filename)) return true;
+  if (mime.startsWith("video/") || /\.(mp4|m4v|mov|qt|webm)$/.test(filename)) return true;
+  return false;
+}
+
+function rawVaultClipsFromRows(clips) {
+  return (Array.isArray(clips) ? clips : []).filter(isRawVaultMedia);
+}
+
+function vaultOnlyTags(existing) {
+  const tags = clipTags({ tags: existing });
+  if (!tags.includes("raw-vault")) tags.push("raw-vault");
+  return tags;
+}
+
+function extractHttpsUrls(message) {
+  const matches = String(message || "").match(/https:\/\/[^\s<>"']+/gi) || [];
+  return matches.map((url) => url.replace(/[),.;!?]+$/g, "")).filter(Boolean);
+}
+
+function isRawSourceLink(url) {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    if (host === "dropbox.com" || host.endsWith(".dropbox.com") || host === "dl.dropboxusercontent.com" || host.endsWith(".dropboxusercontent.com")) {
+      return true;
+    }
+    return /\.(mp4|m4v|mov|qt|webm|m4a|mp3|wav|aac|ogg|oga|flac)(?:$|[?#])/i.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+function extractRawSourceLinks(message) {
+  const seen = new Set();
+  const links = [];
+  for (const url of extractHttpsUrls(message)) {
+    if (!isRawSourceLink(url) || seen.has(url)) continue;
+    seen.add(url);
+    links.push(url);
+  }
+  return links;
+}
+
+function rawVaultPendingFromLinks(links) {
+  return (Array.isArray(links) ? links : []).map((source) => ({ source, status: "pending" }));
 }
 
 function scoreFilterFromMessage(message) {
@@ -2961,6 +3035,7 @@ async function writeStudioEdit(token, actor, request, env, ctx) {
     const origin = new URL(request.url).origin;
     const downloadUrl = signedClip?.videoUrl
       || (libraryClip ? `${origin}/api/bot/clips/${encodeURIComponent(libraryClip.id)}/file` : "");
+    const rawSourceLinks = extractRawSourceLinks(message);
     scheduleBackground(ctx, () => dispatchBotEvent(token, {
       eventType: "clip.edit_request",
       targetId: clipId,
@@ -2975,6 +3050,8 @@ async function writeStudioEdit(token, actor, request, env, ctx) {
         general,
         videoWork: true,
         rawUpload,
+        rawVaultPending: rawVaultPendingFromLinks(rawSourceLinks),
+        rawVaultUpload: `${origin}/api/bot/raw-vault`,
         initialAckPosted: true,
         fastPath: false,
         assignedBot: "Command Studio",
@@ -3534,6 +3611,62 @@ async function handleBotClipRender(request, env, clipId) {
   });
 }
 
+async function handleBotRawVaultUpload(request, env) {
+  const bot = await resolveBotCallback(request);
+  if (!bot.ok) return bot.response;
+  const token = studioServiceToken(env);
+  if (!token) return json({ error: "Worker cannot store raw vault clips without SUPABASE_SERVICE_ROLE_KEY" }, 503);
+
+  const form = await request.formData().catch(() => null);
+  const file = form && (form.get("file") || form.get("video") || form.get("audio"));
+  if (!file || typeof file.arrayBuffer !== "function") return json({ error: "Upload the raw file as form field file" }, 400);
+
+  const filename = String((form && form.get("filename")) || file.name || "raw.mp4").trim().slice(0, 180) || "raw.mp4";
+  const mime = mimeFromUpload(file.type || "", filename);
+  if (!ALLOWED_MIME.has(mime) || (!mime.startsWith("video/") && !mime.startsWith("audio/"))) {
+    return json({ error: "Raw Vault accepts MP4, WebM, MOV, M4A, MP3, WAV, AAC, OGG, or FLAC" }, 400);
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (!bytes.byteLength) return json({ error: "Raw file is empty" }, 400);
+  if (bytes.byteLength > MAX_UPLOAD_BYTES) return json({ error: "File must be between 1 byte and 50 MB" }, 400);
+
+  const title = String((form && form.get("title")) || filename.replace(/\.[^.]+$/, "")).trim().slice(0, 120) || "Raw upload";
+  const source = String((form && form.get("source")) || "").trim().slice(0, 1000);
+  const createdBy = String((form && form.get("createdBy")) || "Command Studio").trim().slice(0, 80) || "Command Studio";
+  const clipId = `rv-${Date.now()}-${randomHex(3)}`;
+  const storagePath = `raw/${clipId}.${extForMime(mime)}`;
+  await uploadStorageObject(token, storagePath, bytes, mime);
+
+  const now = new Date().toISOString();
+  await sbRest(token, "/command_clips", {
+    method: "POST",
+    body: {
+      id: clipId,
+      folder: "Shop B-Roll",
+      title,
+      filename,
+      mime,
+      size_bytes: bytes.byteLength,
+      sample: false,
+      status: "raw_vault",
+      transcript: [],
+      cut_ids: [],
+      caption: title,
+      hue: 170,
+      tags: vaultOnlyTags([]),
+      storage_path: storagePath,
+      processing_status: "ready",
+      auto_sorted_reason: source || null,
+      created_by: createdBy,
+      updated_by: createdBy,
+      created_at: now,
+      updated_at: now,
+    },
+  });
+
+  return json({ ok: true, id: clipId, clipId, storagePath, title, filename, source: source || null });
+}
+
 async function proxyToBotBridge(request, subPath) {
   const url = new URL(request.url);
   const target = `${BRIDGE_BASE}${subPath}${url.search}`;
@@ -3790,6 +3923,10 @@ export default {
       if (botClipRenderMatch && method === "POST") {
         return handleBotClipRender(request, env, botClipRenderMatch[1]);
       }
+      if (path === "/api/bot/raw-vault") {
+        if (method !== "POST") return json({ error: "Method not allowed" }, 405);
+        return handleBotRawVaultUpload(request, env);
+      }
       if (path.startsWith("/api/bot/") && path !== "/api/bot/config") {
         return proxyToBotBridge(request, path);
       }
@@ -3912,11 +4049,15 @@ export default {
         const sizeBytes = Number(body.sizeBytes || 0);
         const folder = String(body.folder || "Shop B-Roll");
         const title = String(body.title || filename.replace(/\.[^.]+$/, "")).trim().slice(0, 120) || "Uploaded clip";
+        const vaultOnly = Boolean(body.vaultOnly || body.rawVault);
 
         if (!/^[a-zA-Z0-9._-]+$/.test(clipId) || !storagePath.startsWith("raw/")) {
           return json({ error: "Invalid clipId or storagePath" }, 400);
         }
         if (!ALLOWED_MIME.has(mime)) return json({ error: UPLOAD_MIME_ERROR }, 400);
+        if (vaultOnly && !mime.startsWith("video/") && !mime.startsWith("audio/")) {
+          return json({ error: "Raw Vault accepts video or audio files" }, 400);
+        }
         if (!Number.isFinite(sizeBytes) || sizeBytes <= 0 || sizeBytes > MAX_UPLOAD_BYTES) {
           return json({ error: "File must be between 1 byte and 50 MB" }, 400);
         }
@@ -3945,8 +4086,8 @@ export default {
           }
         }
 
-        const botConn = await ensureBotConnection(token);
-        const botActive = Boolean(botConn.enabled && botConn.auto_process && String(botConn.webhook_url || "").trim());
+        const botConn = vaultOnly ? null : await ensureBotConnection(token);
+        const botActive = Boolean(botConn && botConn.enabled && botConn.auto_process && String(botConn.webhook_url || "").trim());
         const transcript = [
           { id: "t1", text: "Uploaded", mistake: false },
           { id: "t2", text: "clip", mistake: false },
@@ -3966,62 +4107,68 @@ export default {
             mime,
             size_bytes: Math.round(sizeBytes),
             sample: false,
-            status: "raw",
+            status: vaultOnly ? "raw_vault" : "raw",
             transcript,
             cut_ids: [],
             caption: title,
             hue: 170,
+            tags: vaultOnly ? vaultOnlyTags([]) : [],
             storage_path: storagePath,
             thumb_path: thumbPath,
             duration_sec: typeof body.durationSec === "number" ? body.durationSec : null,
             width: typeof body.width === "number" ? Math.round(body.width) : null,
             height: typeof body.height === "number" ? Math.round(body.height) : null,
-            processing_status: botActive ? "awaiting_bot" : "ready",
+            processing_status: vaultOnly ? "ready" : (botActive ? "awaiting_bot" : "ready"),
             has_thumb: Boolean(thumbPath),
             created_by: actor.actor,
             updated_by: actor.actor,
           },
         });
 
-        const signedRaw = await signStorageUrls(token, [storagePath], 3600);
-        const downloadUrl = signedRaw.get(storagePath)
-          || `${new URL(request.url).origin}/api/bot/clips/${encodeURIComponent(clipId)}/file`;
-        const job = await dispatchBotEvent(token, {
-          eventType: "clip.ingest",
-          targetId: clipId,
-          metadata: {
-            clipId,
-            title,
-            filename,
-            mime,
-            sizeBytes,
-            downloadUrl,
-            rawUrl: downloadUrl,
-            founder: actor.displayName || actor.actor,
-            initialFolder: folder,
-            durationSec: body.durationSec ?? null,
-            width: body.width ?? null,
-            height: body.height ?? null,
-          },
-          createdBy: actor.actor,
-        });
-
-        if (job?.status === "dispatched") {
-          await sbRest(token, `/command_clips?id=eq.${encodeURIComponent(clipId)}`, {
-            method: "PATCH",
-            body: { processing_status: "bot_working", updated_at: new Date().toISOString() },
+        let job = null;
+        if (!vaultOnly) {
+          const signedRaw = await signStorageUrls(token, [storagePath], 3600);
+          const downloadUrl = signedRaw.get(storagePath)
+            || `${new URL(request.url).origin}/api/bot/clips/${encodeURIComponent(clipId)}/file`;
+          job = await dispatchBotEvent(token, {
+            eventType: "clip.ingest",
+            targetId: clipId,
+            metadata: {
+              clipId,
+              title,
+              filename,
+              mime,
+              sizeBytes,
+              downloadUrl,
+              rawUrl: downloadUrl,
+              founder: actor.displayName || actor.actor,
+              initialFolder: folder,
+              durationSec: body.durationSec ?? null,
+              width: body.width ?? null,
+              height: body.height ?? null,
+            },
+            createdBy: actor.actor,
           });
+
+          if (job?.status === "dispatched") {
+            await sbRest(token, `/command_clips?id=eq.${encodeURIComponent(clipId)}`, {
+              method: "PATCH",
+              body: { processing_status: "bot_working", updated_at: new Date().toISOString() },
+            });
+          }
         }
 
-        scheduleBackground(ctx, async () => {
-          const latest = await loadStudioState(token);
-          const latestLibrary = mergeLibraryVisuals(await loadChatLibrary(token), latest.visuals);
-          const tagged = await tagLibraryVisuals(env, token, latestLibrary, latest.visuals, { limit: 2 });
-          if (!tagged.changed) return;
-          const fresh = await loadStudioState(token);
-          fresh.visuals = { ...(fresh.visuals || {}), ...tagged.visuals };
-          await saveStudioState(token, actor, fresh);
-        });
+        if (!vaultOnly) {
+          scheduleBackground(ctx, async () => {
+            const latest = await loadStudioState(token);
+            const latestLibrary = mergeLibraryVisuals(await loadChatLibrary(token), latest.visuals);
+            const tagged = await tagLibraryVisuals(env, token, latestLibrary, latest.visuals, { limit: 2 });
+            if (!tagged.changed) return;
+            const fresh = await loadStudioState(token);
+            fresh.visuals = { ...(fresh.visuals || {}), ...tagged.visuals };
+            await saveStudioState(token, actor, fresh);
+          });
+        }
         const ws = await loadWorkspace(token, actor);
         return json({ ...ws, uploadedClipId: clipId, botJob: job });
       }
@@ -4737,6 +4884,13 @@ export {
   writeStudioEdit,
   handleBotClipRender,
   handleBotClipFile,
+  handleBotRawVaultUpload,
+  isArchivedClip,
+  isVaultOnlyClip,
+  visibleLibraryClips,
+  rawVaultClipsFromRows,
+  extractRawSourceLinks,
+  loadWorkspace,
   signedUploadUrlFromPayload,
   mimeFromUpload,
   storagePathFromMediaUrl,
