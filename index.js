@@ -55,6 +55,11 @@ const STUDIO_STATE_EVENT_TYPE = "studio.state";
 
 const JWKS_TTL_MS = 10 * 60 * 1000;
 let jwksCache = null;
+const FOUNDER_CACHE_TTL_MS = 30 * 1000;
+const founderCache = new Map();
+const SIGNED_URL_CACHE_TTL_MS = 50 * 60 * 1000;
+const signedUrlCache = new Map();
+let studioOpsTableMissing = false;
 
 function slugifyBot(name) {
   return String(name || "")
@@ -338,6 +343,11 @@ async function resolveFounder(request) {
   const verified = await verifySupabaseJwt(token);
   if (!verified?.email) return { ok: false, response: json({ error: "Unauthorized" }, 401) };
 
+  const cached = founderCache.get(verified.email);
+  if (cached && Date.now() - cached.at < FOUNDER_CACHE_TTL_MS) {
+    return { ok: true, token, actor: cached.actor };
+  }
+
   // Verify user is in public.founders (exact ops.bcicapital.io allowlist)
   try {
     const rows = await sbRest(
@@ -352,17 +362,15 @@ async function resolveFounder(request) {
   }
 
   const displayName = FOUNDER_NAMES[verified.email] || verified.email;
-  return {
-    ok: true,
-    token,
-    actor: {
-      actor: displayName,
-      displayName,
-      email: verified.email,
-      localPreview: false,
-      kind: "person",
-    },
+  const actor = {
+    actor: displayName,
+    displayName,
+    email: verified.email,
+    localPreview: false,
+    kind: "person",
   };
+  founderCache.set(verified.email, { at: Date.now(), actor });
+  return { ok: true, token, actor };
 }
 
 function maskWebhookUrl(url) {
@@ -636,6 +644,15 @@ async function dispatchBotEvent(token, input) {
 async function signStorageUrls(token, paths, expiresIn = 3600) {
   const unique = [...new Set(paths.filter(Boolean))];
   if (unique.length === 0) return new Map();
+  const map = new Map();
+  const missing = [];
+  const now = Date.now();
+  for (const path of unique) {
+    const cached = signedUrlCache.get(`${token}|${expiresIn}|${path}`);
+    if (cached && cached.exp > now) map.set(path, cached.url);
+    else missing.push(path);
+  }
+  if (missing.length === 0) return map;
   const res = await fetch(`${SUPABASE_URL}/storage/v1/object/sign/${BUCKET}`, {
     method: "POST",
     headers: {
@@ -643,17 +660,18 @@ async function signStorageUrls(token, paths, expiresIn = 3600) {
       authorization: "Bearer " + token,
       "content-type": "application/json",
     },
-    body: JSON.stringify({ expiresIn, paths: unique }),
+    body: JSON.stringify({ expiresIn, paths: missing }),
   });
-  const map = new Map();
   if (!res.ok) return map;
   const list = await res.json().catch(() => []);
+  const cacheTtl = Math.min(SIGNED_URL_CACHE_TTL_MS, Math.max(30_000, (Number(expiresIn) || 3600) * 1000 - 60_000));
   for (const item of list || []) {
     if (item?.path && item?.signedURL) {
       const full = item.signedURL.startsWith("http")
         ? item.signedURL
         : `${SUPABASE_URL}/storage/v1${item.signedURL}`;
       map.set(item.path, full);
+      signedUrlCache.set(`${token}|${expiresIn}|${item.path}`, { url: full, exp: now + cacheTtl });
     }
   }
   return map;
@@ -740,10 +758,10 @@ async function refreshEditsPlaybackUrls(token, edits, clips) {
   return applyFreshEditPlaybackUrls(edits, signedMap, library);
 }
 
-async function studioStateWithFreshPlayback(token, state) {
+async function studioStateWithFreshPlayback(token, state, clips) {
   const current = state && typeof state === "object" ? state : defaultStudioState();
   try {
-    const edits = await refreshEditsPlaybackUrls(token, current.edits || {}, null);
+    const edits = await refreshEditsPlaybackUrls(token, current.edits || {}, clips);
     return { ...current, edits };
   } catch {
     return current;
@@ -1389,34 +1407,47 @@ async function writeStudioStateToBotJobs(token, state) {
   return { ok: false, detail: safePersistDetail(lastError || "studio-state-v1 upsert failed") };
 }
 
+function isMissingStudioOpsTable(err) {
+  const msg = err instanceof Error ? err.message : String(err || "");
+  return /command_studio_ops|PGRST205|Could not find the table/i.test(msg);
+}
+
 async function readStudioStateFromTable(token) {
+  if (studioOpsTableMissing) return readStudioStateFromBotJobs(token);
   try {
     const rows = await sbRest(token, "/command_studio_ops?id=eq.default&limit=1");
     if (rows && rows[0]?.payload) return mergeStudioState(rows[0].payload);
-  } catch {
+  } catch (err) {
+    if (isMissingStudioOpsTable(err)) studioOpsTableMissing = true;
     // table may not exist yet
   }
   return readStudioStateFromBotJobs(token);
 }
 
 async function writeStudioStateToTable(token, state) {
-  try {
-    await sbRest(token, "/command_studio_ops", {
-      method: "POST",
-      headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
-      body: { id: "default", payload: state, updated_at: state.updatedAt, updated_by: state.updatedBy },
-    });
-    return { ok: true, detail: "" };
-  } catch {
+  if (!studioOpsTableMissing) {
     try {
-      const patched = await sbRest(token, "/command_studio_ops?id=eq.default", {
-        method: "PATCH",
-        headers: { Prefer: "return=representation" },
-        body: { payload: state, updated_at: state.updatedAt, updated_by: state.updatedBy },
+      await sbRest(token, "/command_studio_ops", {
+        method: "POST",
+        headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+        body: { id: "default", payload: state, updated_at: state.updatedAt, updated_by: state.updatedBy },
       });
-      if (Array.isArray(patched) ? patched.length > 0 : Boolean(patched)) return { ok: true, detail: "" };
-    } catch {
-      // command_studio_ops is optional until the table exists
+      return { ok: true, detail: "" };
+    } catch (err) {
+      if (isMissingStudioOpsTable(err)) studioOpsTableMissing = true;
+      else {
+        try {
+          const patched = await sbRest(token, "/command_studio_ops?id=eq.default", {
+            method: "PATCH",
+            headers: { Prefer: "return=representation" },
+            body: { payload: state, updated_at: state.updatedAt, updated_by: state.updatedBy },
+          });
+          if (Array.isArray(patched) ? patched.length > 0 : Boolean(patched)) return { ok: true, detail: "" };
+        } catch (patchErr) {
+          if (isMissingStudioOpsTable(patchErr)) studioOpsTableMissing = true;
+          // command_studio_ops is optional until the table exists
+        }
+      }
     }
   }
   return writeStudioStateToBotJobs(token, state);
@@ -2515,14 +2546,14 @@ async function composeStudioChatReply({ env, actor, message, intent, thread, lib
 
 async function loadChatLibrary(token) {
   try {
-    const rows = await sbRest(token, "/command_clips?select=*&order=created_at.desc");
+    const rows = await sbRest(
+      token,
+      "/command_clips?select=id,title,filename,caption,folder,status,mime,storage_path,render_path,auto_sorted_reason,duration_sec,created_at,created_by,thumb_path,tags,sample&order=created_at.desc",
+    );
     return visibleLibraryClips(Array.isArray(rows) ? rows : []);
   } catch {
     try {
-      const rows = await sbRest(
-        token,
-        "/command_clips?select=id,title,filename,caption,folder,status,mime,storage_path,render_path,auto_sorted_reason,duration_sec,created_at,created_by,thumb_path&order=created_at.desc",
-      );
+      const rows = await sbRest(token, "/command_clips?select=*&order=created_at.desc");
       return visibleLibraryClips(Array.isArray(rows) ? rows : []);
     } catch {
       return [];
@@ -2662,12 +2693,28 @@ async function tagLibraryVisuals(env, token, library, visuals, { limit = 4 } = {
 }
 
 async function signChatClips(token, clips) {
-  const signed = [];
-  for (const clip of Array.isArray(clips) ? clips : []) {
-    const row = await signChatClip(token, clip);
-    if (row) signed.push(row);
+  const list = Array.isArray(clips) ? clips.filter(Boolean) : [];
+  if (!list.length) return [];
+  const paths = list.map((clip) => clip.render_path || clip.storage_path || "").filter(Boolean);
+  let signedMap = new Map();
+  try {
+    signedMap = await signStorageUrls(token, paths, 3600);
+  } catch {
+    signedMap = new Map();
   }
-  return signed;
+  return list.map((clip) => {
+    const path = clip.render_path || clip.storage_path || "";
+    const mime = clip.mime || mimeFromFilename(clip.filename) || (clipMediaType(clip) === "photo" ? "image/jpeg" : "video/mp4");
+    return {
+      id: clip.id,
+      title: clip.title || (clipMediaType(clip) === "photo" ? "Studio photo" : "Studio video"),
+      caption: clip.caption || "",
+      folder: clip.folder || "",
+      mime,
+      mediaType: clipMediaType(clip),
+      videoUrl: path ? signedMap.get(path) || "" : "",
+    };
+  });
 }
 
 function resolveDeleteTargets(message, library, hint = {}) {
@@ -2774,7 +2821,11 @@ function normalizeBotJobStatus(status) {
 }
 
 async function readStudioEdits(token, actor, url) {
-  const state = await studioStateWithFreshPlayback(token, await loadStudioState(token));
+  const [rawState, library] = await Promise.all([
+    loadStudioState(token),
+    loadChatLibrary(token).catch(() => []),
+  ]);
+  const state = await studioStateWithFreshPlayback(token, rawState, library);
   const clipId = String(url.searchParams.get("clipId") || "").trim();
   const thread = clipId ? (state.edits[clipId] || []) : state.edits;
   return json({ thread, edits: state.edits, me: actor });
@@ -2965,9 +3016,8 @@ async function writeStudioEdit(token, actor, request, env, ctx) {
       }
     }
     const matched = lookup.match || (intent === "tweak" ? tweakClip : null);
-    attached = matched ? await signChatClip(token, matched) : null;
-    if (attached) signedClips = [attached];
-    const phrased = await composeStudioChatReply({
+    const signedPromise = matched ? signChatClip(token, matched) : Promise.resolve(null);
+    const phrasedPromise = composeStudioChatReply({
       env,
       actor,
       message,
@@ -2976,7 +3026,7 @@ async function writeStudioEdit(token, actor, request, env, ctx) {
       library,
       socials: current.socials,
       clipTitle: tweakClip?.title || clipTitle,
-      attached,
+      attached: matched,
       videoWork,
       alternatives: lookup.alternatives,
       visuals: current.visuals,
@@ -2985,6 +3035,9 @@ async function writeStudioEdit(token, actor, request, env, ctx) {
       tweakClip,
       tweakApplied,
     });
+    const [signedClip, phrased] = await Promise.all([signedPromise, phrasedPromise]);
+    attached = signedClip;
+    if (attached) signedClips = [attached];
     replyText = phrased.text;
     replyModel = phrased.model;
   }
@@ -3880,7 +3933,7 @@ function withAssetCacheHeaders(request, response) {
     headers.set("pragma", "no-cache");
     headers.set("expires", "0");
   } else if (isCode) {
-    headers.set("cache-control", "no-cache, must-revalidate");
+    headers.set("cache-control", "public, max-age=31536000, immutable");
   }
   const noBody = request.method.toUpperCase() === "HEAD" || response.status === 204 || response.status === 304 || response.body === null;
   return new Response(noBody ? null : response.body, { status: response.status, statusText: response.statusText, headers });
@@ -4602,19 +4655,14 @@ export default {
 
       // Studio socials, video-edit chat, and post/schedule helpers (additive)
       if (path === "/api/studio/state" && method === "GET") {
-        const state = await studioStateWithFreshPlayback(token, await loadStudioState(token));
-        let botBridge = null;
-        let jobs = [];
-        try {
-          botBridge = sanitizeBotConfig(await ensureBotConnection(token));
-        } catch {
-          botBridge = null;
-        }
-        try {
-          jobs = await listRecentBotJobs(token, 25);
-        } catch {
-          jobs = [];
-        }
+        const [rawState, botConn, jobs, library] = await Promise.all([
+          loadStudioState(token),
+          ensureBotConnection(token).catch(() => null),
+          listRecentBotJobs(token, 25).catch(() => []),
+          loadChatLibrary(token).catch(() => []),
+        ]);
+        const state = await studioStateWithFreshPlayback(token, rawState, library);
+        const botBridge = botConn ? sanitizeBotConfig(botConn) : null;
         return json({
           ...state,
           bots: ACTIVE_BOTS,

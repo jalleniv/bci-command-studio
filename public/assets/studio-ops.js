@@ -122,6 +122,7 @@
     attachError: "",
     rawVaultFilter: "all",
     rawVaultQuery: "",
+    rawVaultLimit: 24,
     rawVaultError: "",
     rawVaultStatus: "",
     sendingChat: false,
@@ -1032,23 +1033,44 @@
       const height = video.videoHeight || null;
       let thumbBase64 = null;
       try {
-        const seekTo = durationSec && durationSec > 1 ? Math.min(1, durationSec * 0.2) : 0;
-        await new Promise((resolve) => {
+        const seekVideo = (time) => new Promise((resolve) => {
+          if (Math.abs((video.currentTime || 0) - time) < 0.001 && video.readyState >= 2) { resolve(); return; }
           const timer = window.setTimeout(() => resolve(), 4000);
           video.onseeked = () => { window.clearTimeout(timer); resolve(); };
-          video.currentTime = seekTo;
+          video.currentTime = time;
         });
-        if (video.videoWidth > 0 && video.videoHeight > 0) {
+        if (video.readyState < 2) {
+          await new Promise((resolve) => {
+            const timer = window.setTimeout(() => resolve(), 4000);
+            video.onloadeddata = () => { window.clearTimeout(timer); resolve(); };
+          });
+        }
+        await seekVideo(0);
+        const drawThumb = () => {
+          if (!(video.videoWidth > 0 && video.videoHeight > 0)) return null;
           const scale = Math.min(1, 480 / video.videoWidth);
           const canvas = document.createElement("canvas");
           canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
           canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
           const ctx = canvas.getContext("2d");
-          if (ctx) {
-            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-            thumbBase64 = canvas.toDataURL("image/jpeg", 0.8);
-          }
+          if (!ctx) return null;
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          return { canvas, ctx };
+        };
+        const frameIsDark = (drawn) => {
+          if (!drawn) return false;
+          const data = drawn.ctx.getImageData(0, 0, drawn.canvas.width, drawn.canvas.height).data;
+          let sum = 0;
+          const pixels = data.length / 4;
+          for (let i = 0; i < data.length; i += 4) sum += (data[i] + data[i + 1] + data[i + 2]) / 3;
+          return pixels > 0 && (sum / pixels) < 8;
+        };
+        let drawn = drawThumb();
+        if (frameIsDark(drawn)) {
+          await seekVideo(0.1);
+          drawn = drawThumb() || drawn;
         }
+        if (drawn) thumbBase64 = drawn.canvas.toDataURL("image/jpeg", 0.8);
       } catch { /* thumbnail is optional */ }
       return { durationSec, width, height, thumbBase64 };
     } catch {
@@ -1600,8 +1622,12 @@
   async function hydrate() {
     if (!document.querySelector(".studio")) return;
     if (!tokenFromSession()) return;
-    try {
-      const data = await api("/api/studio/state");
+    const [studioResult, workspaceResult] = await Promise.allSettled([
+      api("/api/studio/state"),
+      api("/api/workspace"),
+    ]);
+    if (studioResult.status === "fulfilled") {
+      const data = studioResult.value;
       if (data.socials && !socialsEditorBusy()) { state.socials = normalizeSocials(data.socials); saveJson(LS_SOCIALS, state.socials); }
       if (Array.isArray(data.posts)) { state.posts = data.posts; saveJson(LS_POSTS, state.posts); }
       if (data.edits) { state.edits = mergeChatEdits(state.edits, data.edits); saveJson(LS_EDITS, state.edits); }
@@ -1615,20 +1641,21 @@
           if (socials.botBridge) state.botBridge = socials.botBridge;
         } catch { /* state payload is enough when present */ }
       }
-    } catch {
+    } else {
       try {
         const me = await api("/api/me");
         state.me = me;
       } catch { /* local fallback */ }
     }
-    try {
-      const workspace = await api("/api/workspace");
-      applyWorkspacePayload(workspace, { keepCaptionDrafts: true });
-    } catch { /* clip list can still come from the page */ }
-    try {
-      const edits = await api("/api/studio/edits");
-      if (edits.edits) { state.edits = mergeChatEdits(state.edits, edits.edits); saveJson(LS_EDITS, state.edits); }
-    } catch { /* shared history stays on the last local copy */ }
+    if (workspaceResult.status === "fulfilled") {
+      applyWorkspacePayload(workspaceResult.value, { keepCaptionDrafts: true });
+    }
+    if (!(studioResult.status === "fulfilled" && studioResult.value && studioResult.value.edits)) {
+      try {
+        const edits = await api("/api/studio/edits");
+        if (edits.edits) { state.edits = mergeChatEdits(state.edits, edits.edits); saveJson(LS_EDITS, state.edits); }
+      } catch { /* shared history stays on the last local copy */ }
+    }
   }
 
   function setOpsView(view, clip) {
@@ -1913,7 +1940,6 @@
       chatClips().map((c) => c.id).join(","),
       state.listening ? "1" : "0",
       state.pendingAttach ? (state.pendingAttach.name + ":" + state.pendingAttach.size + ":" + state.pendingAttach.folder) : "",
-      state.uploadStatus || "",
       state.attachError || "",
       state.uploadBusy ? "1" : "0",
       clipStatusLabel(selectedChatClip()),
@@ -1938,9 +1964,9 @@
       state.rawVaultFilter || "",
       state.rawVaultQuery || "",
       state.rawVaultError || "",
-      state.rawVaultStatus || "",
-      (state.clips || []).map((clip) => [clip.id, clip.rawUrl, clip.mime, clip.storagePath].join(":")).join(","),
-      (state.rawVault || []).map((clip) => [clip.id, clip.rawUrl, clip.mime, clip.storagePath, clip.status].join(":")).join(","),
+      String(state.rawVaultLimit || 24),
+      (state.clips || []).map((clip) => [clip.id, stableMediaKey(clip.rawUrl), clip.mime, clip.storagePath].join(":")).join(","),
+      (state.rawVault || []).map((clip) => [clip.id, stableMediaKey(clip.rawUrl), stableMediaKey(clip.thumbUrl), clip.mime, clip.storagePath, clip.status].join(":")).join(","),
     ].join("|");
     if (host.dataset.view === state.view && host.dataset.sig === signature && host.innerHTML) return;
     const draftEl = host.querySelector("#studio-ops-chat-input");
@@ -2834,7 +2860,7 @@
     }
     return `<article class="studio-ops-vault-card is-footage" data-vault-kind="footage" data-phone-preview="${escapeAttr(url)}" data-phone-download="${escapeAttr(downloadUrl || url)}" data-phone-title="${escapeAttr(title)}" data-phone-mime="${escapeAttr(clip.mime || "video/mp4")}" data-phone-clip="${escapeAttr(clip.workspaceId || clip.id)}" data-phone-raw="1">
       <div class="studio-ops-vault-thumb" data-phone-open role="button" tabindex="0" aria-label="Watch raw footage">
-        ${url ? `<video src="${escapeAttr(url)}" muted playsinline preload="metadata"></video>` : `<span>Raw footage</span>`}
+        ${(() => { const thumb = playableMediaUrl(clip.thumbUrl || ""); return thumb ? `<img src="${escapeAttr(thumb)}" alt="" decoding="async">` : `<span>Raw footage</span>`; })()}
       </div>
       <strong>${escapeHtml(title)}</strong>
       <p class="meta">${escapeHtml(meta)}</p>
@@ -2847,13 +2873,15 @@
   }
   function rawVaultHtml() {
     const clips = rawVaultClips();
+    const limit = Math.max(24, Number(state.rawVaultLimit) || 24);
+    const visible = clips.slice(0, limit);
     const filter = state.rawVaultFilter || "all";
     const pills = [
       { id: "all", label: "All" },
       { id: "footage", label: "Raw Footage" },
       { id: "audio", label: "Raw Audio" },
     ].map((pill) => `<button type="button" class="studio-ops-pill${filter === pill.id ? " is-on" : ""}" data-vault-filter="${pill.id}"><strong>${pill.label}</strong></button>`).join("");
-    const cards = clips.map(rawVaultCardHtml).join("") || `<p class="studio-ops-empty">${filter === "audio" ? "No raw audio yet. Drop an M4A, MP3, or WAV file here." : filter === "footage" ? "No raw footage yet. Drop an MP4 or MOV here." : "No raw footage or audio yet. Drop a file here to keep it in Raw Vault."}</p>`;
+    const cards = visible.map(rawVaultCardHtml).join("") || `<p class="studio-ops-empty">${filter === "audio" ? "No raw audio yet. Drop an M4A, MP3, or WAV file here." : filter === "footage" ? "No raw footage yet. Drop an MP4 or MOV here." : "No raw footage or audio yet. Drop a file here to keep it in Raw Vault."}</p>`;
     return `<div class="panel studio-ops-vault" id="studio-ops-vault-drop">
       <div class="studio-ops-vault-head">
         <div>
@@ -2873,20 +2901,38 @@
       <p class="studio-ops-attach-error" id="studio-ops-vault-error"${state.rawVaultError ? "" : " hidden"}>${escapeHtml(state.rawVaultError || "")}</p>
       <p class="meta studio-ops-upload-status" id="studio-ops-vault-status">${escapeHtml(state.rawVaultStatus || "")}</p>
       <div class="studio-ops-vault-grid">${cards}</div>
+      ${clips.length > visible.length ? `<div class="studio-ops-vault-more"><button type="button" class="ghost" id="studio-ops-vault-more">Load more</button></div>` : ""}
     </div>`;
   }
   function bindVault(host) {
     host.querySelectorAll("[data-vault-filter]").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.rawVaultFilter = btn.getAttribute("data-vault-filter") || "all";
+        state.rawVaultLimit = 24;
         host.dataset.sig = "";
         renderPanel();
+      });
+    });
+    const moreBtn = host.querySelector("#studio-ops-vault-more");
+    if (moreBtn) {
+      moreBtn.addEventListener("click", () => {
+        state.rawVaultLimit = Math.max(24, Number(state.rawVaultLimit) || 24) + 24;
+        host.dataset.sig = "";
+        renderPanel();
+      });
+    }
+    host.querySelectorAll(".studio-ops-vault-thumb img").forEach((img) => {
+      img.addEventListener("error", () => {
+        const span = document.createElement("span");
+        span.textContent = "Raw footage";
+        img.replaceWith(span);
       });
     });
     const search = host.querySelector("#studio-ops-vault-search");
     if (search) {
       search.addEventListener("input", () => {
         state.rawVaultQuery = search.value;
+        state.rawVaultLimit = 24;
         host.dataset.sig = "";
         renderPanel();
         const next = document.querySelector("#studio-ops-vault-search");
@@ -3194,6 +3240,35 @@
     await sendEdit(host);
   }
 
+  let externalUploads = 0;
+  let workspaceCache = null;
+  let uploadRefreshQueued = false;
+  function uploadInFlight() {
+    return Boolean(state.uploadBusy) || externalUploads > 0;
+  }
+  function noteUploadStart() {
+    externalUploads += 1;
+  }
+  function noteUploadEnd() {
+    externalUploads = Math.max(0, externalUploads - 1);
+    if (!uploadInFlight()) queueUploadRefresh();
+  }
+  function queueUploadRefresh() {
+    if (uploadRefreshQueued) return;
+    uploadRefreshQueued = true;
+    window.setTimeout(() => {
+      uploadRefreshQueued = false;
+      if (uploadInFlight()) return;
+      void hydrate().then(() => {
+        tick();
+        const panel = document.getElementById("studio-ops-panel");
+        if (!panel || !state.view || socialsEditorBusy() || panelEditorBusy()) return;
+        if (state.phonePreview) return;
+        backgroundRenderPanel();
+      }).catch(() => {});
+    }, 0);
+  }
+
   async function uploadStudioFile(file, folder, onStatus, opts) {
     const prepared = await prepareStudioFile(file);
     const mime = mimeFromFile(prepared);
@@ -3268,6 +3343,7 @@
       return mapped;
     } finally {
       state.uploadBusy = false;
+      if (!uploadInFlight()) queueUploadRefresh();
     }
   }
 
@@ -3325,29 +3401,36 @@
   }
   async function refreshChatHistory() {
     if (!tokenFromSession()) return;
-    try {
-      const studio = await api("/api/studio/state");
+    if (uploadInFlight()) return;
+    const [studioResult, workspaceResult] = await Promise.allSettled([
+      api("/api/studio/state"),
+      api("/api/workspace"),
+    ]);
+    if (studioResult.status === "fulfilled") {
+      const studio = studioResult.value;
       if (studio.edits) {
         state.edits = mergeChatEdits(state.edits, studio.edits);
         saveJson(LS_EDITS, state.edits);
       }
       if (Array.isArray(studio.jobs)) state.botJobs = studio.jobs;
       if (studio.botBridge) state.botBridge = studio.botBridge;
-    } catch { /* keep the local shared copy */ }
-    try {
-      const workspace = await api("/api/workspace");
+    }
+    if (workspaceResult.status === "fulfilled") {
+      const workspace = workspaceResult.value;
       applyWorkspacePayload(workspace);
       if (workspace.bot && Array.isArray(workspace.bot.jobs) && workspace.bot.jobs.length) {
         state.botJobs = workspace.bot.jobs;
       }
-    } catch { /* clip preview can stay on the last copy */ }
-    try {
-      const data = await api("/api/studio/edits");
-      if (data.edits) {
-        state.edits = mergeChatEdits(state.edits, data.edits);
-        saveJson(LS_EDITS, state.edits);
-      }
-    } catch { /* keep the local shared copy */ }
+    }
+    if (!(studioResult.status === "fulfilled" && studioResult.value && studioResult.value.edits)) {
+      try {
+        const data = await api("/api/studio/edits");
+        if (data.edits) {
+          state.edits = mergeChatEdits(state.edits, data.edits);
+          saveJson(LS_EDITS, state.edits);
+        }
+      } catch { /* keep the local shared copy */ }
+    }
     const thread = threadForClipId(state.chatClipId);
     if (state.awaitingReplyAt && threadHasBotReplySince(thread, state.awaitingReplyAt)) {
       state.awaitingReplyAt = 0;
@@ -3582,7 +3665,26 @@
           }
         }
       } catch { /* keep the original upload body */ }
-      const res = await originalFetch(input, init);
+      const reqUrl = typeof input === "string" ? input : (input && input.url) || "";
+      const reqMethod = String((init && init.method) || (input && input.method) || "GET").toUpperCase();
+      const isWorkspaceGet = reqMethod === "GET" && /\/api\/workspace(?:\?|$)/.test(reqUrl);
+      if (isWorkspaceGet && uploadInFlight() && workspaceCache) {
+        return workspaceCache.clone();
+      }
+      const startedUpload = reqMethod === "POST" && /\/api\/clips\/upload-url(?:\?|$)/.test(reqUrl) && !state.uploadBusy;
+      if (startedUpload) noteUploadStart();
+      let res;
+      try {
+        res = await originalFetch(input, init);
+      } catch (err) {
+        if (startedUpload) noteUploadEnd();
+        if (reqMethod === "PUT" && /\/storage\/v1\/object\/upload\/sign\//.test(reqUrl) && !state.uploadBusy && externalUploads > 0) noteUploadEnd();
+        throw err;
+      }
+      if (startedUpload && !res.ok) noteUploadEnd();
+      if (reqMethod === "POST" && /\/api\/clips\/upload-complete(?:\?|$)/.test(reqUrl) && !state.uploadBusy && externalUploads > 0) noteUploadEnd();
+      if (reqMethod === "PUT" && /\/storage\/v1\/object\/upload\/sign\//.test(reqUrl) && !state.uploadBusy && externalUploads > 0 && !res.ok) noteUploadEnd();
+      if (isWorkspaceGet && res.ok) workspaceCache = res.clone();
       try {
         const url = typeof input === "string" ? input : (input && input.url) || "";
         if (!/\/api\/(workspace|studio\/state|studio\/socials)(?:\?|$)/.test(url)) return res;
@@ -3728,6 +3830,7 @@
     if (studioSyncTimer) return;
     studioSyncTimer = window.setInterval(() => {
       if (document.hidden || !tokenFromSession() || !document.querySelector(".studio")) return;
+      if (uploadInFlight()) return;
       void hydrate().then(() => {
         tick();
         const panel = document.getElementById("studio-ops-panel");
