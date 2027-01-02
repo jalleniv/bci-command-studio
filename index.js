@@ -1,6 +1,23 @@
 /* BCI Command Studio — Cloudflare Worker Backend (Cloudflare Free + Supabase Free)
    Matches ops.bcicapital.io (Supabase Auth + public.founders allowlist) and raven.bcicapital.io (Worker + [assets]). */
 
+import { AsyncLocalStorage } from "node:async_hooks";
+
+const requestTiming = new AsyncLocalStorage();
+
+function noteTiming(kind, ms) {
+  const store = requestTiming.getStore();
+  if (!store || !Number.isFinite(ms)) return;
+  store[kind] = (store[kind] || 0) + ms;
+}
+
+function serverTimingHeader() {
+  const store = requestTiming.getStore();
+  if (!store) return "";
+  const total = Date.now() - store.started;
+  return `db;dur=${Math.round(store.db || 0)}, sign;dur=${Math.round(store.sign || 0)}, ai;dur=${Math.round(store.ai || 0)}, total;dur=${Math.round(total)}`;
+}
+
 const SUPABASE_URL = "https://xtjrnvdedaltwbbvqidr.supabase.co";
 const PUBLISHABLE_KEY = "sb_publishable_TN75vZ1OE1wcZ-d-PhpNBg_qHjCjVLC";
 const BRIDGE_BASE = SUPABASE_URL + "/functions/v1/command-bot-bridge";
@@ -55,9 +72,10 @@ const STUDIO_STATE_EVENT_TYPE = "studio.state";
 
 const JWKS_TTL_MS = 10 * 60 * 1000;
 let jwksCache = null;
-const FOUNDER_CACHE_TTL_MS = 30 * 1000;
+const FOUNDER_CACHE_TTL_MS = 5 * 60 * 1000;
 const founderCache = new Map();
-const SIGNED_URL_CACHE_TTL_MS = 50 * 60 * 1000;
+const SIGNED_URL_CACHE_TTL_MS = 5 * 60 * 60 * 1000;
+const SIGNED_URL_TTL_SEC = 6 * 3600;
 const signedUrlCache = new Map();
 let studioOpsTableMissing = false;
 
@@ -117,14 +135,14 @@ function marketingBotRoster(bots) {
 }
 
 function json(data, status = 200) {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: {
-      "content-type": "application/json; charset=utf-8",
-      "cache-control": "private, no-store",
-      "x-content-type-options": "nosniff",
-    },
-  });
+  const headers = {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "private, no-store",
+    "x-content-type-options": "nosniff",
+  };
+  const timing = serverTimingHeader();
+  if (timing) headers["server-timing"] = timing;
+  return new Response(JSON.stringify(data), { status, headers });
 }
 
 function randomHex(bytes = 32) {
@@ -299,16 +317,50 @@ function safePersistDetail(text) {
     .slice(0, 240);
 }
 
+async function sbRpc(token, fn, body = {}) {
+  const started = Date.now();
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`, {
+    method: "POST",
+    headers: supabaseRestHeaders(token),
+    body: JSON.stringify(body),
+  });
+  noteTiming("db", Date.now() - started);
+  if (!res.ok) {
+    const txt = await res.text().catch(() => "");
+    throw new Error(`Supabase RPC ${res.status}: ${txt.slice(0, 200)}`);
+  }
+  return res.json();
+}
+
+async function loadStudioBundle(token) {
+  const store = requestTiming.getStore();
+  if (store?.bundle) return store.bundle;
+  if (store?.bundleTried) return null;
+  if (store) store.bundleTried = true;
+  try {
+    const data = await sbRpc(token, "command_studio_bundle");
+    if (data && typeof data === "object" && Array.isArray(data.clips)) {
+      if (store) store.bundle = data;
+      return data;
+    }
+  } catch {
+    // Tests and older databases fall back to the existing REST reads.
+  }
+  return null;
+}
+
 async function sbRest(token, path, opts = {}) {
   const headers = {
     ...supabaseRestHeaders(token),
     ...(opts.headers || {}),
   };
+  const started = Date.now();
   const res = await fetch(SUPABASE_URL + "/rest/v1" + path, {
     method: opts.method || "GET",
     headers,
     body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
   });
+  noteTiming("db", Date.now() - started);
   if (!res.ok) {
     const txt = await res.text().catch(() => "");
     throw new Error(`Supabase REST ${res.status}: ${txt.slice(0, 200)}`);
@@ -641,7 +693,7 @@ async function dispatchBotEvent(token, input) {
   return rows[0];
 }
 
-async function signStorageUrls(token, paths, expiresIn = 3600) {
+async function signStorageUrls(token, paths, expiresIn = SIGNED_URL_TTL_SEC) {
   const unique = [...new Set(paths.filter(Boolean))];
   if (unique.length === 0) return new Map();
   const map = new Map();
@@ -653,6 +705,7 @@ async function signStorageUrls(token, paths, expiresIn = 3600) {
     else missing.push(path);
   }
   if (missing.length === 0) return map;
+  const signStarted = Date.now();
   const res = await fetch(`${SUPABASE_URL}/storage/v1/object/sign/${BUCKET}`, {
     method: "POST",
     headers: {
@@ -662,6 +715,7 @@ async function signStorageUrls(token, paths, expiresIn = 3600) {
     },
     body: JSON.stringify({ expiresIn, paths: missing }),
   });
+  noteTiming("sign", Date.now() - signStarted);
   if (!res.ok) return map;
   const list = await res.json().catch(() => []);
   const cacheTtl = Math.min(SIGNED_URL_CACHE_TTL_MS, Math.max(30_000, (Number(expiresIn) || 3600) * 1000 - 60_000));
@@ -677,7 +731,7 @@ async function signStorageUrls(token, paths, expiresIn = 3600) {
   return map;
 }
 
-const PLAYBACK_SIGN_TTL_SEC = 3600;
+const PLAYBACK_SIGN_TTL_SEC = SIGNED_URL_TTL_SEC;
 
 function storagePathFromMediaUrl(url) {
   const raw = String(url || "").trim();
@@ -804,8 +858,22 @@ async function resolvePlaybackUrl(token, { clipId, mediaUrl, variant } = {}) {
 }
 
 async function loadWorkspace(token, actor) {
-  const [items, rules, clips, winners, checklist, bots, outcomes, lessons, versions, botConn, jobs] =
-    await Promise.all([
+  const bundle = await loadStudioBundle(token);
+  const [items, rules, clips, winners, checklist, bots, outcomes, lessons, versions, botConn, jobs] = bundle
+    ? [
+      Array.isArray(bundle.raven_items) ? bundle.raven_items : [],
+      Array.isArray(bundle.raven_rules) ? bundle.raven_rules : [],
+      Array.isArray(bundle.clips) ? bundle.clips : [],
+      Array.isArray(bundle.winners) ? bundle.winners : [],
+      Array.isArray(bundle.checklist) ? bundle.checklist : [],
+      Array.isArray(bundle.bots) ? bundle.bots : [],
+      Array.isArray(bundle.outcomes) ? bundle.outcomes : [],
+      Array.isArray(bundle.lessons) ? bundle.lessons : [],
+      Array.isArray(bundle.lesson_versions) ? bundle.lesson_versions : [],
+      bundle.bot_connection || await ensureBotConnection(token),
+      visibleBotJobs(Array.isArray(bundle.jobs) ? bundle.jobs : []),
+    ]
+    : await Promise.all([
       sbRest(token, "/command_raven_items?select=id,folder,title,inbound,draft,rationale,lane,status,sort_order&order=sort_order.asc"),
       sbRest(token, "/command_raven_rules?select=id,name,lane,description&order=name.asc"),
       sbRest(token, "/command_clips?select=*&order=created_at.asc"),
@@ -828,7 +896,7 @@ async function loadWorkspace(token, actor) {
       if (c.render_path) toSign.push(c.render_path);
     }
   }
-  const signedMap = await signStorageUrls(token, toSign, 3600);
+  const signedMap = await signStorageUrls(token, toSign, SIGNED_URL_TTL_SEC);
   const enrichClip = (c) => {
     const renderedUrl = c.render_path ? signedMap.get(c.render_path) || null : null;
     return {
@@ -1454,6 +1522,12 @@ async function writeStudioStateToTable(token, state) {
 }
 
 async function loadStudioState(token) {
+  const bundle = await loadStudioBundle(token);
+  if (bundle?.studio_state && typeof bundle.studio_state === "object") {
+    const fromBundle = mergeStudioState(bundle.studio_state);
+    studioMemoryState = fromBundle;
+    return fromBundle;
+  }
   const fromTable = await readStudioStateFromTable(token);
   if (fromTable) {
     studioMemoryState = fromTable;
@@ -2429,6 +2503,39 @@ function studioChatSystemPrompt() {
   ].join(" ");
 }
 
+async function streamStudioChatModel(env, model, input, onToken) {
+  const result = await env.AI.run(model, { ...input, stream: true });
+  if (!result || typeof result.getReader !== "function") return result;
+  const reader = result.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let text = "";
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const parts = buffer.split("\n");
+    buffer = parts.pop() || "";
+    for (const line of parts) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("data:")) continue;
+      const payload = trimmed.slice(5).trim();
+      if (!payload || payload === "[DONE]") continue;
+      try {
+        const parsed = JSON.parse(payload);
+        const piece = parsed?.response || parsed?.choices?.[0]?.delta?.content || "";
+        if (piece) {
+          text += piece;
+          onToken(piece, text);
+        }
+      } catch {
+        // Ignore a partial SSE line; the next chunk completes it.
+      }
+    }
+  }
+  return { response: text };
+}
+
 async function runStudioChatModel(env, messages) {
   if (!env?.AI || typeof env.AI.run !== "function") return { text: "", model: "fallback" };
   const deadline = Date.now() + STUDIO_CHAT_AI_TIMEOUT_MS;
@@ -2447,12 +2554,15 @@ async function runStudioChatModel(env, messages) {
     };
     if (isReasoningStudioChatModel(model)) input.chat_template_kwargs = { enable_thinking: false };
     try {
+      const onToken = requestTiming.getStore()?.onToken;
+      const aiStarted = Date.now();
       const result = await Promise.race([
-        env.AI.run(model, input),
+        onToken ? streamStudioChatModel(env, model, input, onToken) : env.AI.run(model, input),
         new Promise((_, reject) => {
           setTimeout(() => reject(new Error("ai-timeout")), budget);
         }),
       ]);
+      noteTiming("ai", Date.now() - aiStarted);
       const text = sanitizeStudioChatReply(stripStudioChatSpeakerLabel(extractAiText(result)));
       if (text) return { text, model };
     } catch {
@@ -2545,6 +2655,10 @@ async function composeStudioChatReply({ env, actor, message, intent, thread, lib
 }
 
 async function loadChatLibrary(token) {
+  const bundle = await loadStudioBundle(token);
+  if (bundle && Array.isArray(bundle.clips)) {
+    return visibleLibraryClips(bundle.clips);
+  }
   try {
     const rows = await sbRest(
       token,
@@ -2831,22 +2945,63 @@ async function readStudioEdits(token, actor, url) {
   return json({ thread, edits: state.edits, me: actor });
 }
 
+async function streamStudioEdit(token, actor, request, env, ctx) {
+  const { readable, writable } = new TransformStream();
+  const writer = writable.getWriter();
+  const encoder = new TextEncoder();
+  const send = (event, data) => writer.write(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+  const store = requestTiming.getStore() || { started: Date.now(), db: 0, sign: 0, ai: 0 };
+  store.onToken = (piece, text) => {
+    void send("token", { piece, text });
+  };
+  const work = (async () => {
+    try {
+      await send("ack", { ok: true, typing: true });
+      const response = await writeStudioEdit(token, actor, request, env, ctx);
+      const payload = await response.json();
+      await send("done", payload);
+    } catch (err) {
+      await send("error", { error: err instanceof Error ? err.message : "Chat failed" });
+    } finally {
+      await writer.close();
+    }
+  })();
+  if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(work);
+  else void work;
+  const headers = {
+    "content-type": "text/event-stream; charset=utf-8",
+    "cache-control": "private, no-store",
+    "x-content-type-options": "nosniff",
+  };
+  const timing = serverTimingHeader();
+  if (timing) headers["server-timing"] = timing;
+  return new Response(readable, { status: 200, headers });
+}
+
 async function writeStudioEdit(token, actor, request, env, ctx) {
   const started = Date.now();
   const body = await request.json().catch(() => ({}));
   const normalized = normalizeEditClip(body.clipId, body.clipTitle);
-  const message = String(body.message || "").trim().slice(0, 2000);
+  const message = String(body.message || "").trim().slice(0, 8000);
   if (!message) return json({ error: "Type what you want changed" }, 400);
 
   const rawUpload = isRawVideoUpload(message, {
     rawUpload: Boolean(body.rawUpload || body.uploadedRaw),
     uploadedRaw: Boolean(body.rawUpload || body.uploadedRaw),
   });
-  const [current, rawLibrary, recentJobs] = await Promise.all([
-    loadStudioState(token),
-    loadChatLibrary(token),
-    listRecentBotJobs(token, 12).catch(() => []),
-  ]);
+  const bundle = await loadStudioBundle(token);
+  const [current, rawLibrary, recentJobs] = bundle
+    ? [
+      bundle.studio_state && typeof bundle.studio_state === "object" ? mergeStudioState(bundle.studio_state) : await loadStudioState(token),
+      visibleLibraryClips(Array.isArray(bundle.clips) ? bundle.clips : []),
+      visibleBotJobs(Array.isArray(bundle.jobs) ? bundle.jobs.slice(0, 12) : []),
+    ]
+    : await Promise.all([
+      loadStudioState(token),
+      loadChatLibrary(token),
+      listRecentBotJobs(token, 12).catch(() => []),
+    ]);
+  if (bundle?.studio_state) studioMemoryState = current;
   let library = visibleLibraryClips(mergeLibraryVisuals(libraryFromStudioState(current, rawLibrary), current.visuals));
   const libraryClip = normalized.general ? null : matchLibraryClipByRef(library, normalized.clipId, normalized.clipTitle);
   const clipId = libraryClip?.id || normalized.clipId;
@@ -3071,7 +3226,7 @@ async function writeStudioEdit(token, actor, request, env, ctx) {
   attachSignedClips(botMsg, signedClips);
   thread.push(botMsg);
 
-  current.edits[clipId] = thread.slice(-80);
+  current.edits[clipId] = thread;
   const saved = await saveStudioState(token, actor, current);
   scheduleBackground(ctx, async () => {
     const latest = await loadStudioState(token);
@@ -3388,7 +3543,7 @@ async function handleBotEdits(request, env, url, path, method) {
     const videoUrl = String(body.videoUrl || body.editedUrl || "").trim().slice(0, 1000);
     const videoClipId = String(body.clipId || "").trim().slice(0, 80);
     const caption = String(body.caption || "").trim().slice(0, 2200);
-    let message = String(body.message || "").trim().slice(0, 2000);
+    let message = String(body.message || "").trim().slice(0, 8000);
     if (!message && (videoUrl || videoClipId)) message = caption || "Here's the video.";
     if (!message) return json({ error: "Message is required" }, 400);
     const senderName = String(body.senderName || body.assignedBot || "Command Studio").trim().slice(0, 80) || "Command Studio";
@@ -3447,7 +3602,7 @@ async function handleBotEdits(request, env, url, path, method) {
       botMsg.parallelMode = PARALLEL_EDIT_MODE;
     }
     thread.push(botMsg);
-    current.edits[clipId] = thread.slice(-80);
+    current.edits[clipId] = thread;
     const saved = await saveStudioStateForBot(
       bot.token,
       { actor: senderName, displayName: senderName },
@@ -3541,7 +3696,7 @@ async function attachRenderedClipToChat(bot, env, threadId, clip, videoUrl) {
       status: "completed",
       createdAt: new Date().toISOString(),
     });
-    current.edits[threadId] = thread.slice(-80);
+    current.edits[threadId] = thread;
     await saveStudioStateForBot(bot.token, { actor: "Command Studio", displayName: "Command Studio" }, current, env, {
       clipId: threadId,
       id: thread[thread.length - 1].id,
@@ -3941,6 +4096,11 @@ function withAssetCacheHeaders(request, response) {
 
 export default {
   async fetch(request, env, ctx) {
+    return requestTiming.run({ started: Date.now(), db: 0, sign: 0, ai: 0 }, () => handleStudioRequest(request, env, ctx));
+  },
+};
+
+async function handleStudioRequest(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
     const method = request.method.toUpperCase();
@@ -4655,12 +4815,20 @@ export default {
 
       // Studio socials, video-edit chat, and post/schedule helpers (additive)
       if (path === "/api/studio/state" && method === "GET") {
-        const [rawState, botConn, jobs, library] = await Promise.all([
-          loadStudioState(token),
-          ensureBotConnection(token).catch(() => null),
-          listRecentBotJobs(token, 25).catch(() => []),
-          loadChatLibrary(token).catch(() => []),
-        ]);
+        const bundle = await loadStudioBundle(token);
+        const [rawState, botConn, jobs, library] = bundle
+          ? [
+            bundle.studio_state && typeof bundle.studio_state === "object" ? mergeStudioState(bundle.studio_state) : await loadStudioState(token),
+            bundle.bot_connection || await ensureBotConnection(token).catch(() => null),
+            visibleBotJobs(Array.isArray(bundle.jobs) ? bundle.jobs : []),
+            Array.isArray(bundle.clips) ? bundle.clips : [],
+          ]
+          : await Promise.all([
+            loadStudioState(token),
+            ensureBotConnection(token).catch(() => null),
+            listRecentBotJobs(token, 25).catch(() => []),
+            loadChatLibrary(token).catch(() => []),
+          ]);
         const state = await studioStateWithFreshPlayback(token, rawState, library);
         const botBridge = botConn ? sanitizeBotConfig(botConn) : null;
         return json({
@@ -4704,6 +4872,10 @@ export default {
       }
 
       if ((path === "/api/studio/edits" || path === "/api/studio/video-edits") && method === "POST") {
+        const accept = String(request.headers.get("accept") || "");
+        if (path === "/api/studio/edits" && accept.includes("text/event-stream")) {
+          return streamStudioEdit(token, actor, request, env, ctx);
+        }
         return writeStudioEdit(token, actor, request, env, ctx);
       }
 
@@ -4911,8 +5083,7 @@ export default {
       const msg = err instanceof Error ? err.message : String(err);
       return json({ error: msg.slice(0, 240) }, 500);
     }
-  },
-};
+}
 
 export {
   classifyStudioChatIntent,

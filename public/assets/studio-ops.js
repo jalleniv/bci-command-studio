@@ -46,6 +46,7 @@
   const LS_SOCIALS = "bci.studio.socials";
   const LS_POSTS = "bci.studio.posts";
   const LS_EDITS = "bci.studio.edits";
+  const LS_CHAT_CLIP = "bci.studio.chatClip";
   const NAV_SOCIALS = "studio-ops-nav-socials";
   const NAV_POST = "studio-ops-nav-post";
   const NAV_CHAT = "studio-ops-nav-chat";
@@ -82,8 +83,8 @@
     bots: FALLBACK_BOTS.slice(),
     botBridge: null,
     me: null,
-    chatClipId: GENERAL_CLIP_ID,
-    chatClipTitle: GENERAL_CLIP_TITLE,
+    chatClipId: (loadJson(LS_CHAT_CLIP, {}) || {}).id || GENERAL_CLIP_ID,
+    chatClipTitle: (loadJson(LS_CHAT_CLIP, {}) || {}).title || GENERAL_CLIP_TITLE,
     postClipId: "",
     postClipTitle: "",
     postCaption: "",
@@ -386,7 +387,17 @@
     return clips;
   }
   function chatClips() {
-    return [{ id: GENERAL_CLIP_ID, title: GENERAL_CLIP_TITLE }, ...collectClips({ allowEmpty: true })];
+    const clips = [{ id: GENERAL_CLIP_ID, title: GENERAL_CLIP_TITLE }, ...collectClips({ allowEmpty: true })];
+    const seen = new Set(clips.map((clip) => String(clip.id)));
+    Object.keys(state.edits || {}).forEach((id) => {
+      if (!id || seen.has(id) || id === GENERAL_CLIP_ID) return;
+      const thread = Array.isArray(state.edits[id]) ? state.edits[id] : [];
+      if (!thread.length) return;
+      const titled = [...thread].reverse().find((msg) => msg && msg.clipTitle);
+      clips.push({ id, title: (titled && titled.clipTitle) || id });
+      seen.add(id);
+    });
+    return clips;
   }
   function formatChatTime(value) {
     if (!value) return "";
@@ -754,7 +765,7 @@
     (Array.isArray(local) ? local : []).forEach((msg) => {
       if (!msg) return;
       if (next.some((item) => sameChatTurn(item, msg))) return;
-      if (msg.pending || String(msg.id || "").indexOf("local-") === 0) next.push(msg);
+      next.push(msg);
     });
     return next.sort((a, b) => (Date.parse((a && a.createdAt) || "") || 0) - (Date.parse((b && b.createdAt) || "") || 0));
   }
@@ -1141,9 +1152,16 @@
   function canRetryPost(post) {
     return post && (post.status === "queued" || post.status === "dispatch_failed" || post.needsWebhook || post.dispatchStatus === "queued" || post.dispatchStatus === "dispatch_failed");
   }
+  function rememberChatClip() {
+    saveJson(LS_CHAT_CLIP, { id: state.chatClipId || GENERAL_CLIP_ID, title: state.chatClipTitle || GENERAL_CLIP_TITLE });
+  }
   function ensureClip() {
     const clips = chatClips();
-    if (!state.chatClipId || !clips.some((c) => c.id === state.chatClipId || c.workspaceId === state.chatClipId)) {
+    const libraryReady = Array.isArray(state.clips) && state.clips.length > 0;
+    if (!state.chatClipId) {
+      state.chatClipId = GENERAL_CLIP_ID;
+      state.chatClipTitle = GENERAL_CLIP_TITLE;
+    } else if (libraryReady && !clips.some((c) => c.id === state.chatClipId || c.workspaceId === state.chatClipId)) {
       state.chatClipId = GENERAL_CLIP_ID;
       state.chatClipTitle = GENERAL_CLIP_TITLE;
     } else {
@@ -1458,11 +1476,13 @@
   }
   async function loadPhonePreviewMedia(source) {
     if (!source) return;
+    const existing = playableMediaUrl((source && source.url) || "");
     state.phonePreview = {
       ...(state.phonePreview || {}),
       ...source,
       source,
-      loading: true,
+      url: existing || (source && source.url) || "",
+      loading: !existing,
       error: "",
     };
     mountPhonePreview();
@@ -1619,6 +1639,28 @@
     document.querySelectorAll(".library-card > .studio-ops-card-caption, .cut-card > .studio-ops-card-caption, .clip-row > .studio-ops-card-caption").forEach((box) => box.remove());
   }
 
+  function prefetchStudioMedia(workspace) {
+    const clips = []
+      .concat(Array.isArray(workspace && workspace.clips) ? workspace.clips : [])
+      .concat(Array.isArray(workspace && workspace.rawVault) ? workspace.rawVault : [])
+      .slice(0, 8);
+    clips.forEach((clip) => {
+      const thumb = clip && (clip.thumb_url || clip.thumbUrl);
+      if (thumb) {
+        const img = new Image();
+        img.decoding = "async";
+        img.src = thumb;
+      }
+      const media = clip && (clip.rendered_url || clip.raw_url || clip.renderedUrl || clip.rawUrl);
+      if (media) {
+        const link = document.createElement("link");
+        link.rel = "prefetch";
+        link.href = media;
+        document.head.appendChild(link);
+      }
+    });
+  }
+
   async function hydrate() {
     if (!document.querySelector(".studio")) return;
     if (!tokenFromSession()) return;
@@ -1649,6 +1691,7 @@
     }
     if (workspaceResult.status === "fulfilled") {
       applyWorkspacePayload(workspaceResult.value, { keepCaptionDrafts: true });
+      prefetchStudioMedia(workspaceResult.value);
     }
     if (!(studioResult.status === "fulfilled" && studioResult.value && studioResult.value.edits)) {
       try {
@@ -1667,6 +1710,7 @@
       state.postClipTitle = clip.title || clip.id;
       state.chatClipId = clip.id;
       state.chatClipTitle = clip.title || clip.id;
+      rememberChatClip();
     }
     const stage = document.querySelector(".stage");
     if (!stage) return;
@@ -3058,6 +3102,7 @@
     if (clip) clip.addEventListener("change", () => {
       state.chatClipId = clip.value;
       state.chatClipTitle = clip.options[clip.selectedIndex].textContent;
+      rememberChatClip();
       host.dataset.sig = "";
       renderPanel();
       void refreshChatHistory();
@@ -3457,6 +3502,54 @@
     }
   }
 
+  async function streamStudioEdit(payload, clipId) {
+    const token = tokenFromSession();
+    if (!token) throw new Error("Not signed in");
+    const res = await fetch("/api/studio/edits", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + token,
+        "content-type": "application/json",
+        accept: "text/event-stream",
+      },
+      body: JSON.stringify(payload),
+      cache: "no-store",
+    });
+    if (!res.ok || !res.body) throw new Error("stream unavailable");
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let donePayload = null;
+    const applyPartial = (text) => {
+      const thread = (state.edits[clipId] || []).slice();
+      const last = thread[thread.length - 1];
+      if (last && last.role === "bot" && last.streaming) last.message = text;
+      else thread.push({ role: "bot", senderName: "Command Studio", assignedBot: "Command Studio", message: text, streaming: true, createdAt: new Date().toISOString() });
+      state.edits[clipId] = thread;
+      const panel = document.getElementById("studio-ops-panel");
+      if (panel) panel.dataset.sig = "";
+      renderPanel();
+    };
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const chunks = buffer.split("\n\n");
+      buffer = chunks.pop() || "";
+      for (const chunk of chunks) {
+        const event = (chunk.match(/^event: (.+)$/m) || [])[1] || "message";
+        const dataLine = (chunk.match(/^data: (.+)$/m) || [])[1];
+        if (!dataLine) continue;
+        const data = JSON.parse(dataLine);
+        if (event === "token" && data.text) applyPartial(data.text);
+        if (event === "done") donePayload = data;
+        if (event === "error") throw new Error(data.error || "Chat failed");
+      }
+    }
+    if (!donePayload) throw new Error("stream ended early");
+    return donePayload;
+  }
+
   async function sendEdit(host) {
     if (state.uploadBusy || state.sendingChat) return;
     const input = host.querySelector("#studio-ops-chat-input");
@@ -3512,18 +3605,24 @@
     if (panel) panel.dataset.sig = "";
     renderPanel();
     try {
-      const data = await api("/api/studio/edits", {
-        method: "POST",
-        body: JSON.stringify({
-          clipId,
-          clipTitle,
-          message,
-          videoUrl: attachedUrl || undefined,
-          clipAttached: Boolean(pendingName),
-          rawUpload: Boolean(pendingName),
-          filename: pendingName || (attachedClip && attachedClip.filename) || undefined,
-        }),
-      });
+      const payload = {
+        clipId,
+        clipTitle,
+        message,
+        videoUrl: attachedUrl || undefined,
+        clipAttached: Boolean(pendingName),
+        rawUpload: Boolean(pendingName),
+        filename: pendingName || (attachedClip && attachedClip.filename) || undefined,
+      };
+      let data = null;
+      try {
+        data = await streamStudioEdit(payload, clipId);
+      } catch {
+        data = await api("/api/studio/edits", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+      }
       if (Array.isArray(data.thread)) {
         state.edits[clipId] = data.thread;
         saveJson(LS_EDITS, state.edits);
