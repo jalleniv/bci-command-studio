@@ -3134,18 +3134,21 @@ async function writeStudioEdit(token, actor, request, env, ctx) {
     const filter = scoreFilterFromMessage(message);
     const matches = clipsMatchingScoreFilter(library, filter);
     lookup = { match: matches[0] || null, alternatives: matches.slice(1), reason: "score-filter" };
-    signedClips = await signChatClips(token, matches);
-    attached = signedClips[0] || null;
     const titles = listClipTitles(matches);
-    const phrased = await composeStudioChatReply({
-      env, actor, message, intent, thread, library, socials: current.socials, clipTitle, attached, videoWork, alternatives: matches.slice(1), visuals: current.visuals, jobs: recentJobs,
-      facts: {
-        titles,
-        summary: titles.length
-          ? `List exactly these clips that ${scoreFilterLabel(filter)}: ${titles.join(", ")}.`
-          : `No clips ${scoreFilterLabel(filter)}.`,
-      },
-    });
+    const [signedScoreClips, phrased] = await Promise.all([
+      signChatClips(token, matches),
+      composeStudioChatReply({
+        env, actor, message, intent, thread, library, socials: current.socials, clipTitle, attached: matches[0] || null, videoWork, alternatives: matches.slice(1), visuals: current.visuals, jobs: recentJobs,
+        facts: {
+          titles,
+          summary: titles.length
+            ? `List exactly these clips that ${scoreFilterLabel(filter)}: ${titles.join(", ")}.`
+            : `No clips ${scoreFilterLabel(filter)}.`,
+        },
+      }),
+    ]);
+    signedClips = signedScoreClips;
+    attached = signedClips[0] || null;
     replyText = phrased.text;
     replyModel = phrased.model;
     if (titles.length && !titles.every((title) => replyText.includes(title))) {
